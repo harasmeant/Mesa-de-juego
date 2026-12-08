@@ -184,13 +184,26 @@ def test_dice_attacks_and_what_to_animate():
     assert parse_dice('2d6+3') == (2, 6, 3) and parse_dice('D20') == (1, 20, 0) and parse_dice('1d8 - 1') == (1, 8, -1)
     assert parse_dice('100d6') is None and parse_dice('1d1') is None and parse_dice('fuego') is None
     sheet = '| Arma | Ataque | Daño y tipo |\n|---|---|---|\n| Espada larga | +5 | 1d8+3 cortante |\n| Daga | -1 | 1d4 |\n'
-    assert attacks(sheet) == [('Espada larga', 5, '1d8+3'), ('Daga', -1, '1d4')]
+    assert attacks(sheet) == [('Espada larga', 5, '1d8+3', 'cortante'), ('Daga', -1, '1d4', '')]
     assert bounce(0) == 0 and bounce(1) == 0 and bounce(.225) == 1 and 0 < bounce(.6) < bounce(.225)
     old = {'estado': {'a': {'pg': 10, 'estados': ['Cegado']}}, 'turno': 'a', 'flechas': []}
-    new = {'estado': {'a': {'pg': 4, 'estados': ['Envenenado']}}, 'turno': 'b', 'flechas': [['b', 'a']]}
+    new = {'estado': {'a': {'pg': 4, 'estados': ['Envenenado']}}, 'turno': 'b', 'flechas': [['b', 'a', '7 cortante']]}
     assert changes(old, new, mine='b') == [('daño', 'a', '-6'), ('estado', 'a', '+Envenenado'),
                                            ('estado', 'a', '−Cegado'), ('turno', 'b', '¡Te toca!'), ('flecha', 'b', 'a')]
     assert changes(new, new) == []
+
+
+def test_simultaneous_turns_resolve_together():
+    from mesa import Volley
+    v = Volley(['a', 'b', 'c'])
+    assert v.current() is None and not v.complete()
+    assert not v.prepare('a', {'texto': 'x'})
+    v.prepare('a', {'texto': 'cambia de idea'})  # se puede cambiar hasta resolver
+    v.prepare('b', {'objetivo': 'c'})
+    v.sync(['a', 'b'])  # c sale de la mesa: con a y b ya están todos
+    assert v.complete()
+    assert v.take() == [('a', {'texto': 'cambia de idea'}), ('b', {'objetivo': 'c'})] and v.round == 1
+    assert v.take() == [] and v.prepare('b', {'texto': 'y'}) and v.round == 2  # la primera acción abre ronda nueva
 
 
 def test_player_mirror_follows_master():
@@ -284,5 +297,6 @@ if __name__ == '__main__':
     test_network_paths_and_lines()
     test_resources_follow_the_sheet_and_rests()
     test_dice_attacks_and_what_to_animate()
+    test_simultaneous_turns_resolve_together()
     test_player_mirror_follows_master()
     print('ok')

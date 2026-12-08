@@ -176,10 +176,14 @@ class Jugador(QMainWindow):
         self.actions = QWidget(visible=False)
         grid = QGridLayout(self.actions)
         grid.setContentsMargins(0, 0, 0, 0)
-        attack = QPushButton('⚔ Atacar…')
-        attack.setToolTip('Eliges objetivo y arma; el máster decide si golpea')
-        attack.clicked.connect(self.ask_attack)
-        grid.addWidget(attack, 0, 0, 1, 2)
+        self.attack_button = QPushButton('⚔ Atacar…')
+        self.attack_button.setToolTip('Eliges objetivo y arma; el máster decide si golpea')
+        self.attack_button.clicked.connect(self.ask_attack)
+        grid.addWidget(self.attack_button, 0, 0, 1, 2)
+        # Turnos simultáneos: preparas tu acción y se resuelve a la vez que la de todos.
+        self.ready_button = QPushButton('✔ Preparar otra acción…', visible=False)
+        self.ready_button.clicked.connect(self.ask_ready)
+        grid.addWidget(self.ready_button, 3, 0, 1, 4)
         self.dice_count = QSpinBox(minimum=1, maximum=20, suffix=' dados')
         self.dice_mod = QSpinBox(minimum=-20, maximum=20, prefix='mod ')
         grid.addWidget(self.dice_count, 0, 2, 1, 1)
@@ -214,18 +218,21 @@ class Jugador(QMainWindow):
         for rel in targets:
             target.addItem(Path(rel).stem, rel)
         weapon = QComboBox()
-        weapon.addItems([w for w, _, _ in weapons] + ['Otro'])
+        weapon.addItems([w for w, *_ in weapons] + ['Otro'])
         bonus = QSpinBox(minimum=-20, maximum=30, prefix='+ ')
         damage = QLineEdit(placeholderText='1d8+3')
+        kind = QLineEdit(placeholderText='cortante, fuego…')
 
         def pick(index):
             if index < len(weapons):
                 bonus.setValue(weapons[index][1])
                 damage.setText(weapons[index][2])
+                kind.setText(weapons[index][3])
 
         weapon.currentIndexChanged.connect(pick)
         pick(0)
-        for label, widget in (('Objetivo:', target), ('Arma:', weapon), ('Para golpear:', bonus), ('Daño:', damage)):
+        for label, widget in (('Objetivo:', target), ('Arma:', weapon), ('Para golpear:', bonus), ('Daño:', damage),
+                              ('Tipo de daño:', kind)):
             form.addRow(label, widget)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText('⚔ Atacar')
@@ -238,8 +245,14 @@ class Jugador(QMainWindow):
             self.status.setText(f'«{damage.text()}» no es una tirada de daño (p. ej. 1d8+3).')
             return
         self.client.pide({'tipo': 'ataque', 'objetivo': target.currentData(), 'bonificador': bonus.value(),
-                          'daño': damage.text().strip(), 'arma': weapon.currentText() if weapon.currentText() != 'Otro' else ''})
+                          'daño': damage.text().strip(), 'tipo_daño': kind.text().strip(),
+                          'arma': weapon.currentText() if weapon.currentText() != 'Otro' else ''})
         self.status.setText(f'Atacas a {target.currentText()}: espera a que el máster decida…')
+
+    def ask_ready(self):
+        text, ok = QInputDialog.getText(self, 'Preparar acción', '¿Qué haces este asalto? (se revela cuando estén todos)')
+        if ok and text.strip():
+            self.client.pide({'tipo': 'listo', 'texto': text.strip()})
 
     def dado(self, quien, caras, tiradas, total):
         self.board.effects.throw(quien, caras, tiradas, str(total))
@@ -316,7 +329,12 @@ class Jugador(QMainWindow):
         self.board.set_cards([(rel, project.char_state(rel)) for rel in project.characters],
                              lambda: None, lambda _: None)
         self.board.set_initiative(vista.get('iniciativa', False))
-        self.board.arrows = [tuple(x) for x in vista.get('flechas', [])]
+        self.board.arrows = [tuple(x[:2]) for x in vista.get('flechas', [])]
+        self.board.arrow_labels = {tuple(x[:2]): x[2] for x in vista.get('flechas', []) if len(x) > 2 and x[2]}
+        self.board.ready = set(vista.get('listos', []))
+        together = vista.get('simultaneo', False)
+        self.attack_button.setText('⚔ Preparar ataque…' if together else '⚔ Atacar…')
+        self.ready_button.setVisible(together and bool(vista['mio']))
         self.board.set_current(vista.get('turno'))
         self.refresh_notes()
         self.show_sheet()

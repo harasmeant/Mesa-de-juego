@@ -59,7 +59,7 @@ def sees(who, user):
     return '*' in who or user in who
 
 
-def vista(project, escena, turno, iniciativa, usuario, flechas=()):
+def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), simultaneo=False):
     """Lo que ve un jugador: la escena proyectada, la mesa de personajes (los marcados en el Reparto), su personaje,
     y las fichas y notas que el máster le enseña. Nada de quién ve qué: eso es del máster."""
     state = project.char_state
@@ -70,7 +70,8 @@ def vista(project, escena, turno, iniciativa, usuario, flechas=()):
     return {'escena': escena if segura(escena) else '', 'personajes': rels,
             'estado': {rel: {k: v for k, v in state(rel).items() if k != 'ven'} for rel in rels + [mine] if rel},
             'turno': turno if turno in rels else None, 'iniciativa': bool(iniciativa), 'mio': mine,
-            'flechas': [[a, t] for a, t in flechas if a in rels and t in rels],
+            'flechas': [[a, t, label] for a, t, label in flechas if a in rels and t in rels],
+            'listos': [rel for rel in listos if rel in rels], 'simultaneo': bool(simultaneo),
             'fichas': sheets, 'notas': sorted(f"notas/{name.replace('/', '-')}.md" for name, who in project.note_view.items()
                                               if sees(who, usuario))}
 
@@ -180,7 +181,7 @@ class Servidor:
         elif m.get('tipo') == 'tengo' and isinstance(m.get('archivos'), dict):
             c['tiene'] = {k: v for k, v in m['archivos'].items() if isinstance(k, str) and isinstance(v, str)}
             self.envia_vista(s, c)
-        elif c['tiene'] is not None and m.get('tipo') in ('recurso', 'descanso', 'tirada', 'ataque'):
+        elif c['tiene'] is not None and m.get('tipo') in ('recurso', 'descanso', 'tirada', 'ataque', 'listo'):
             self.pedir(c['nombre'], m)
 
     def difunde(self, mensaje):
@@ -302,7 +303,7 @@ class Cliente:
                 (self.carpeta / rel).unlink(missing_ok=True)
         elif tipo == 'vista' and self.carpeta and isinstance(m.get('vista'), dict):
             v = m['vista']
-            rels = [*v['personajes'], *v['fichas'], *v['notas']] + ([v['mio']] if v['mio'] else [])
+            rels = [*v['personajes'], *v['fichas'], *v['notas'], *v['listos']] + ([v['mio']] if v['mio'] else [])
             if not (v['escena'] == '' or segura(v['escena'])) or not all(map(segura, rels)):
                 raise ValueError('ruta fuera de la partida')
             escribe(self.carpeta / 'proyecto.json', json.dumps(espejo(v), ensure_ascii=False, indent=2).encode())

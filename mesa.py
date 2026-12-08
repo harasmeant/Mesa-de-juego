@@ -24,8 +24,8 @@ from PySide6.QtCore import (QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSett
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette,
                            QIntValidator, QKeySequence, QPen, QPixmap, QShortcut)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
+                               QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout,
                                QWidget)
@@ -190,6 +190,41 @@ class Combat:
         self.turn = order.index(current) if current in order else min(self.turn, max(len(order) - 1, 0))
 
 
+class Volley:
+    """Combate simultáneo: cada uno prepara su acción en secreto y, cuando la tienen todos (o lo pide el máster),
+    se resuelven todas a la vez. Las rondas cuentan desde la primera acción preparada tras resolver."""
+
+    def __init__(self, rels):
+        self.rels, self.round, self.actions, self.resolved = list(rels), 1, {}, False
+
+    def order(self):
+        return self.rels
+
+    def current(self):
+        return None  # nadie tiene «el turno»: lo tienen todos
+
+    def sync(self, rels):
+        self.rels = list(rels)
+        self.actions = {rel: a for rel, a in self.actions.items() if rel in self.rels}
+
+    def prepare(self, rel, action):
+        """Guarda (o cambia) la acción de rel; True si con ella empieza una ronda nueva."""
+        new = self.resolved
+        if new:
+            self.round, self.resolved = self.round + 1, False
+        self.actions[rel] = action
+        return new
+
+    def complete(self):
+        return bool(self.rels) and all(rel in self.actions for rel in self.rels)
+
+    def take(self):
+        """Las acciones preparadas, en el orden de la mesa, y la ronda queda resuelta."""
+        actions = [(rel, self.actions[rel]) for rel in self.rels if rel in self.actions]
+        self.actions, self.resolved = {}, bool(actions) or self.resolved
+        return actions
+
+
 def summary(text):
     """Subtítulo de la ficha: la primera línea tras el título, hasta el primer «·» y sin su etiqueta.
     «**Clase y nivel:** Guerrera 3 · …» → 'Guerrera 3'; «*El Obispo Gris · humano*» → 'El Obispo Gris'."""
@@ -287,12 +322,12 @@ def parse_dice(text):
     return int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 0)
 
 
-ATTACK_ROW = re.compile(r'^\|\s*([^|]+?)\s*\|\s*([+-]\s*\d+)\s*\|\s*(\d*d\d+(?:\s*[+-]\s*\d+)?)', re.M)
+ATTACK_ROW = re.compile(r'^\|\s*([^|]+?)\s*\|\s*([+-]\s*\d+)\s*\|\s*(\d*d\d+(?:\s*[+-]\s*\d+)?)\s*([^|\n]*?)\s*\|', re.M)
 
 
 def attacks(text):
-    """Ataques de la tabla de la ficha («| Espada larga | +5 | 1d8+3 cortante |») → [(arma, bonificador, daño)]."""
-    return [(m[1], int(m[2].replace(' ', '')), m[3].replace(' ', '')) for m in ATTACK_ROW.finditer(text)]
+    """Ataques de la tabla de la ficha («| Espada larga | +5 | 1d8+3 cortante |») → [(arma, bonificador, daño, tipo)]."""
+    return [(m[1], int(m[2].replace(' ', '')), m[3].replace(' ', ''), m[4]) for m in ATTACK_ROW.finditer(text)]
 
 
 def changes(old, new, mine=None):
@@ -308,8 +343,8 @@ def changes(old, new, mine=None):
         out += [('estado', rel, f'+{x}') for x in now if x not in was] + [('estado', rel, f'−{x}') for x in was if x not in now]
     if new.get('turno') and new.get('turno') != (old or {}).get('turno'):
         out.append(('turno', new['turno'], '¡Te toca!' if new['turno'] == mine else f"Turno de {Path(new['turno']).stem}"))
-    seen = {tuple(x) for x in (old or {}).get('flechas', [])}
-    out += [('flecha', a, t) for a, t in new.get('flechas', []) if (a, t) not in seen]
+    seen = {tuple(x[:2]) for x in (old or {}).get('flechas', [])}
+    out += [('flecha', a, t) for a, t, *_ in new.get('flechas', []) if (a, t) not in seen]
     return out
 
 
@@ -762,6 +797,12 @@ class Overlay(QWidget):
             path = shield_path(box)
             painter.fillPath(path, QColor(b.colors.accent))
             painter.strokePath(path, QPen(QColor(b.colors.base), 2))
+        for (a, t), text in b.arrow_labels.items():  # arma y daño, a media flecha, para que lo vea todo el mundo
+            if (a, t) in b.arrows and a in b.cards and t in b.cards and b.growth(a, t) >= 1:
+                # Más cerca del atacante: si dos se atacan entre sí, sus etiquetas no se tapan.
+                b.draw_label(painter, self.centre(a) + (self.centre(t) - self.centre(a)) * .35, text)
+        for rel in b.ready & b.cards.keys():  # combate simultáneo: ya tiene su acción preparada
+            pill(painter, QPointF(b.cards[rel].geometry().topLeft()) + QPointF(34, -2), '✔ Listo', b.colors)
         for rel, text in b.notes.items():
             if rel in b.cards:
                 g = b.cards[rel].geometry()
@@ -957,9 +998,11 @@ class Board(QWidget):
         self.readonly = False  # en la app del jugador: solo mirar
         # Combate: quién tiene el turno y lo dibujado en la ronda.
         self.current, self.arrows, self.defending, self.notes, self.on_attack = None, [], set(), {}, None
+        self.ready = set()  # combate simultáneo: quién tiene ya su acción preparada
         self.overlay = Overlay(self)
         self.effects = Effects(self)
         self.arrow_birth = {}  # (atacante, objetivo) → cuándo salió la flecha: crece desde el atacante
+        self.arrow_labels = {}  # (atacante, objetivo) → «Espada larga · 7 cortante»
         self.setMinimumSize(1100, 700)
 
     def resizeEvent(self, event):
@@ -1782,6 +1825,9 @@ class Mesa(QMainWindow):
         self.initiative.toggled.connect(self.board.set_initiative)
         self.initiative.toggled.connect(lambda _: self.update_combat_controls())
         self.initiative.toggled.connect(lambda _: self.share())
+        self.simultaneous = QPushButton('Simultáneo', checkable=True)
+        self.simultaneous.setToolTip('Turnos simultáneos: cada uno prepara su acción y se resuelven todas a la vez')
+        self.simultaneous.toggled.connect(lambda _: self.update_combat_controls())
         self.turn_label = QLabel(wordWrap=True)  # en su propia línea: el orden de la ronda puede ser largo
         self.attack_tool = QPushButton('⚔ Atacar', checkable=True)
         self.attack_tool.setToolTip('Arrastra desde cualquier punto hasta la tarjeta del objetivo')
@@ -1791,8 +1837,10 @@ class Mesa(QMainWindow):
         back.clicked.connect(self.toggle_board)
         row.addWidget(back)
         row.addWidget(self.initiative)
+        row.addWidget(self.simultaneous)
         self.combat_buttons = {}
-        for key, text, slot in (('start', 'Iniciar combate', self.start_combat), ('defend', 'Defender', self.defend),
+        for key, text, slot in (('start', 'Iniciar combate', self.start_combat),
+                                ('prepare', 'Preparar acción…', self.prepare_dialog), ('defend', 'Defender', self.defend),
                                 ('describe', '✎ Describir acción', self.describe), ('next', 'Siguiente turno ▶', self.next_turn),
                                 ('end', 'Terminar combate', self.end_combat)):
             button = QPushButton(text)
@@ -1800,7 +1848,7 @@ class Mesa(QMainWindow):
             self.combat_buttons[key] = button
         row.addWidget(self.combat_buttons['start'])
         row.addWidget(self.attack_tool)
-        for key in ('defend', 'describe', 'next', 'end'):
+        for key in ('prepare', 'defend', 'describe', 'next', 'end'):
             row.addWidget(self.combat_buttons[key])
         row.addStretch()
         lay.addLayout(row)
@@ -1904,8 +1952,9 @@ class Mesa(QMainWindow):
             scene = self.scene()
             args = (self.project, '' if scene is self.default_scene else scene['image'],
                     self.combat.current() if self.combat else None, self.initiative.isChecked())
-            arrows = list(self.board.arrows)
-            self.server.publicar(self.project.folder, lambda user: vista(*args, user, arrows), self.project.players)
+            extra = ([(a, t, self.board.arrow_labels.get((a, t), '')) for a, t in self.board.arrows],
+                     sorted(self.board.ready), isinstance(self.combat, Volley))
+            self.server.publicar(self.project.folder, lambda user: vista(*args, user, *extra), self.project.players)
 
     def player_request(self, user, message):
         """Lo que pide un jugador: tirar dados o atacar (tira el máster, todos lo ven; el ataque lo acepta el máster),
@@ -1920,6 +1969,12 @@ class Mesa(QMainWindow):
             return
         if kind == 'ataque':
             self.player_attack(user, rel, who, message)
+            return
+        if kind == 'listo':
+            text = ' '.join(str(message.get('texto', '')).split())[:200]
+            if rel in self.board.cards and isinstance(self.combat, Volley) and text:
+                self.prepare(rel, {'texto': text, 'usuario': user})
+                self.tell(user, 'Acción preparada: espera a que estén todos.')
             return
         try:
             text = self.project.path(rel).read_text(encoding='utf-8')
@@ -1943,6 +1998,64 @@ class Mesa(QMainWindow):
 
             self.ask_master(f'{who} quiere hacer un descanso {rest_kind}.', accept,
                             lambda: self.tell(user, f'El máster no permite el descanso {rest_kind}.'))
+
+    def prepare(self, rel, action):
+        """Combate simultáneo: guarda la acción (secreta hasta resolver); con todos listos, se resuelve sola."""
+        if self.combat.prepare(rel, action):
+            self.board.arrows.clear()  # lo dibujado dura una ronda
+            self.board.notes.clear()
+            self.log(f'— Ronda {self.combat.round}: preparad vuestras acciones —')
+        self.log(f'{self.name(rel)} tiene su acción preparada')
+        self.show_turn(announce=False)
+        if self.combat.complete():
+            QTimer.singleShot(700, self.resolve)  # un momento para que se vea el último «Listo»
+
+    def resolve(self):
+        """¡Todos a la vez! Cada ataque se tira a la vez (los dados botan juntos) y el máster acepta o rechaza cada uno."""
+        if not isinstance(self.combat, Volley):
+            return
+        actions = self.combat.take()
+        if not actions:
+            return
+        self.log(f'¡Todos a la vez! Se resuelve la ronda {self.combat.round}')
+        for rel, action in actions:
+            if action.get('objetivo') in self.board.cards:
+                self.resolve_attack(rel, action)
+            else:
+                self.board.notes[rel] = action['texto']
+                self.log(f"{self.name(rel)}: {action['texto']}")
+        self.show_turn(announce=False)
+        self.board.redraw()
+
+    def prepare_dialog(self):
+        """El máster prepara la acción de alguien (sus PNJ, o la de un jugador que no tiene la app)."""
+        rels = list(self.board.cards)
+        dialog = QDialog(self, windowTitle='Preparar acción')
+        form = QFormLayout(dialog)
+        actor, target = QComboBox(), QComboBox()
+        for rel in rels:
+            actor.addItem(self.name(rel), rel)
+            target.addItem(self.name(rel), rel)
+        target.insertItem(0, 'Otra acción (descríbela)', None)
+        target.setCurrentIndex(0)
+        bonus = QSpinBox(minimum=-20, maximum=30, prefix='+ ')
+        damage = QLineEdit(placeholderText='1d8+3')
+        text = QLineEdit(placeholderText='Se esconde tras la columna…')
+        for label, widget in (('Quién:', actor), ('Objetivo:', target), ('Para golpear:', bonus), ('Daño:', damage),
+                              ('Acción:', text)):
+            form.addRow(label, widget)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not isinstance(self.combat, Volley):
+            return
+        rel, aim = actor.currentData(), target.currentData()
+        if aim and aim != rel:
+            self.prepare(rel, {'objetivo': aim, 'bonificador': bonus.value(), 'daño': damage.text().strip(),
+                               'usuario': '', 'arma': ''})
+        elif text.text().strip():
+            self.prepare(rel, {'texto': ' '.join(text.text().split()), 'usuario': ''})
 
     def resources_changed(self, rel):
         if rel in self.board.cards:
@@ -1985,17 +2098,33 @@ class Mesa(QMainWindow):
                 or not -20 <= bonus <= 30:
             self.tell(user, 'Ese ataque no se puede: el objetivo tiene que estar en la mesa.')
             return
-        weapon = ' '.join(str(message.get('arma', '')).split())[:40]
-        rolls, total = self.announce_roll(user, rel, 1, 20, bonus, f"{who} ataca a {self.name(target)}"
-                                          + (f' con {weapon}' if weapon else ''))
+        action = {'objetivo': target, 'bonificador': bonus, 'daño': str(damage)[:20], 'usuario': user,
+                  'arma': ' '.join(str(message.get('arma', '')).split())[:40],
+                  'tipo': ' '.join(str(message.get('tipo_daño', '')).split())[:30]}
+        if isinstance(self.combat, Volley):  # se guarda en secreto hasta que estén todos
+            if rel in self.board.cards:
+                self.prepare(rel, action)
+                self.tell(user, f'Ataque a {self.name(target)} preparado: espera a que estén todos.')
+            return
+        self.resolve_attack(rel, action)
+
+    def resolve_attack(self, rel, action):
+        """Tira el ataque (todos ven el dado) y el máster decide si golpea; si sí, se aplica el daño tirado."""
+        user, target, damage, weapon = action['usuario'], action['objetivo'], action['daño'], action['arma']
+        kind = action.get('tipo', '')
+        who = f'{user} ({self.name(rel)})' if user else self.name(rel)
+        rolls, total = self.announce_roll(user, rel, 1, 20, action['bonificador'], f"{who} ataca a {self.name(target)}"
+                                          + (f' con {weapon}' if weapon else '')
+                                          + (f" ({damage}{' ' + kind if kind else ''})" if damage else ''))
         dice = parse_dice(str(damage))
         hurt = roll(*dice)[1] if dice else 0
         hurt = hurt * 2 if rolls[0] == 20 else hurt  # shortcut: el crítico dobla el total, no solo los dados
-        hurt_text = f' · daño {hurt} ({damage})' if dice else ''
+        hurt_text = f" · daño {hurt}{' ' + kind if kind else ''} ({damage})" if dice else ''
 
         def accept():
-            self.attack(target, rel, max(hurt, 0))
-            self.tell(user, f'El máster acepta tu ataque a {self.name(target)}.')
+            if target in self.board.cards:
+                self.attack(target, rel, max(hurt, 0), weapon, kind)
+                self.tell(user, f'El máster acepta tu ataque a {self.name(target)}.')
 
         def reject():
             self.log(f'{self.name(rel)} no golpea a {self.name(target)}')
@@ -2267,17 +2396,27 @@ class Mesa(QMainWindow):
             return None
 
     def update_combat_controls(self):
-        ready = self.initiative.isChecked() and bool(self.board.cards) and self.initiatives() is not None
-        if self.combat and ready:
+        volley = self.simultaneous.isChecked()
+        ready = bool(self.board.cards) and (volley or self.initiative.isChecked() and self.initiatives() is not None)
+        if self.combat and not self.board.cards:
+            self.end_combat()
+        elif isinstance(self.combat, Volley):
+            self.combat.sync(list(self.board.cards))  # alguien entró o salió de la mesa
+            self.show_turn(announce=False)
+        elif self.combat and ready:
             self.combat.sync(self.initiatives())  # alguien entró, salió o cambió su iniciativa
             self.show_turn(announce=False)
-        elif self.combat and not self.board.cards:
-            self.end_combat()
+        in_volley = isinstance(self.combat, Volley)
         self.combat_buttons['start'].setVisible(ready and not self.combat)
-        for key in ('defend', 'describe', 'next', 'end'):
+        for key in ('next', 'end'):
             self.combat_buttons[key].setVisible(bool(self.combat))
-        self.attack_tool.setVisible(bool(self.combat))
+        for key in ('defend', 'describe'):
+            self.combat_buttons[key].setVisible(bool(self.combat) and not in_volley)
+        self.combat_buttons['prepare'].setVisible(in_volley)
+        self.combat_buttons['next'].setText('Resolver ahora ▶' if in_volley else 'Siguiente turno ▶')
+        self.attack_tool.setVisible(bool(self.combat) and not in_volley)
         self.initiative.setEnabled(not self.combat)  # los escudos no se esconden en mitad del combate
+        self.simultaneous.setEnabled(not self.combat)
         self.turn_label.setVisible(bool(self.combat))
         self.log_panel.setVisible(bool(self.combat) or self.log_view.count() > 0)
 
@@ -2300,18 +2439,31 @@ class Mesa(QMainWindow):
             self.statusBar().showMessage(f'No se pudo guardar el registro: {error}')
 
     def start_combat(self):
-        self.combat, self.combat_log = Combat(self.initiatives()), []
+        volley = self.simultaneous.isChecked()
+        self.combat, self.combat_log = (Volley(list(self.board.cards)) if volley else Combat(self.initiatives())), []
         self.combat_file = self.project.path(f"combates/Combate {datetime.now():%Y-%m-%d %H.%M}.md")
         self.log_view.clear()
         self.board.arrows.clear()
         self.board.defending.clear()
         self.board.notes.clear()
-        self.log('Empieza el combate. Orden por iniciativa: ' + ', '.join(
-            f'{self.name(r)} ({v})' for r, v in sorted(self.combat.initiatives.items(), key=lambda x: -x[1])))
+        self.board.ready.clear()
+        if volley:
+            self.log('Empieza el combate con turnos simultáneos: cada uno prepara su acción y se resuelven a la vez.')
+        else:
+            self.log('Empieza el combate. Orden por iniciativa: ' + ', '.join(
+                f'{self.name(r)} ({v})' for r, v in sorted(self.combat.initiatives.items(), key=lambda x: -x[1])))
         self.update_combat_controls()
         self.show_turn()
 
     def show_turn(self, announce=True):
+        if isinstance(self.combat, Volley):
+            self.board.ready = set(self.combat.actions)
+            self.board.set_current(None)
+            names = ', '.join(('✔ ' if r in self.board.ready else '… ') + self.name(r) for r in self.combat.order())
+            self.turn_label.setText(f'Ronda {self.combat.round} · preparados {len(self.board.ready)} de '
+                                    f'{len(self.combat.order())}: {names}')
+            self.share()
+            return
         current = self.combat.current()
         if announce:
             self.board.defending.discard(current)  # defenderse dura hasta su siguiente turno
@@ -2324,6 +2476,9 @@ class Mesa(QMainWindow):
         self.share()
 
     def next_turn(self):
+        if isinstance(self.combat, Volley):
+            self.resolve()
+            return
         self.attack_tool.setChecked(False)
         if self.combat.advance():
             self.board.arrows.clear()  # lo dibujado dura una ronda
@@ -2331,8 +2486,9 @@ class Mesa(QMainWindow):
             self.log(f'— Ronda {self.combat.round}: ' + ' → '.join(self.name(r) for r in self.combat.order()) + ' —')
         self.show_turn()
 
-    def attack(self, target, attacker=None, damage=0):
-        """Ataque del que tiene el turno (herramienta ⚔) o de un jugador que el máster aceptó (con su daño tirado)."""
+    def attack(self, target, attacker=None, damage=0, weapon='', kind=''):
+        """Ataque del que tiene el turno (herramienta ⚔) o de un jugador que el máster aceptó (con su daño tirado).
+        Arma, daño y tipo salen en la flecha y en un aviso a todos los jugadores."""
         attacker = attacker or self.combat.current()
         self.attack_tool.setChecked(False)
         damage, ok = QInputDialog.getInt(self, 'Ataque', f'Daño de {self.name(attacker)} a {self.name(target)} '
@@ -2341,6 +2497,12 @@ class Mesa(QMainWindow):
             return
         self.board.arrows.append((attacker, target))
         self.board.grow_arrow(attacker, target)
+        hit = f"{damage} {kind or 'de daño'}" if damage else 'falla'
+        self.board.arrow_labels[(attacker, target)] = f'{weapon} · {hit}' if weapon else hit
+        if self.server:
+            self.server.difunde({'tipo': 'aviso', 'texto': f"{self.name(attacker)} {'golpea' if damage else 'falla'} a "
+                                 f"{self.name(target)}" + (f' con {weapon}' if weapon else '')
+                                 + (f": {damage} de daño{' ' + kind if kind else ''}" if damage else '')})
         state = self.project.char_state(target)
         apply_hp(state, -damage)
         self.board.cards[target].refresh()
@@ -2370,6 +2532,7 @@ class Mesa(QMainWindow):
         if self.combat:
             self.log(f'Fin del combate tras {self.combat.round} ronda(s).')
         self.combat = None
+        self.board.ready.clear()
         self.attack_tool.setChecked(False)
         self.board.arrows.clear()
         self.board.defending.clear()
