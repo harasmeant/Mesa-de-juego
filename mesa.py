@@ -38,6 +38,7 @@ IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
 PROJECTOR_TITLE = 'Mesa de juego · proyector'
+SHARE_WINDOW = 'Ventana para compartir (Discord, Meet…)'
 TEMPLATES = HERE / 'recursos' / 'plantillas'  # un .md por tipo de ficha; añadir uno crea un tipo nuevo
 # Mods: carpetas con tablas/ y plantillas/ en .md. Solo datos, nunca código: compartirlos no puede hacer daño.
 # Los de serie van en recursos/mods; los del usuario (o de la comunidad), en MODS.
@@ -1589,12 +1590,20 @@ class Mesa(QMainWindow):
             g = screen.geometry()
             self.screens.addItem(f'{screen.name()} · {g.width()}×{g.height()}')
         self.screens.setCurrentIndex(self.screens.count() - 1)  # el último conectado suele ser el proyector
+        self.screens.addItem(SHARE_WINDOW)
 
     def set_projecting(self, on):
         self.project_button.setText('Quitar proyección (F5)' if on else 'Proyectar (F5)')
         if not on:
             self.projector.hide()
             return
+        if self.screens.currentText() == SHARE_WINDOW:
+            # Ventana normal (16:9) en vez de pantalla completa: Discord, Meet, OBS… la eligen por su título.
+            self.projector.unsetCursor()
+            self.projector.showNormal()
+            self.projector.resize(1280, 720)
+            return
+        self.projector.setCursor(Qt.CursorShape.BlankCursor)
         screen = QGuiApplication.screens()[max(self.screens.currentIndex(), 0)]
         self.projector.setScreen(screen)
         if not os.environ.get('SWAYSOCK'):
