@@ -179,6 +179,20 @@ def test_resources_follow_the_sheet_and_rests():
     assert state['recursos'] == {'Maná': [12, 12], 'Ki': [3, 3], 'Inspiración': [1, 1]} and state['pg'] == 20
 
 
+def test_dice_attacks_and_what_to_animate():
+    from mesa import attacks, bounce, changes, parse_dice
+    assert parse_dice('2d6+3') == (2, 6, 3) and parse_dice('D20') == (1, 20, 0) and parse_dice('1d8 - 1') == (1, 8, -1)
+    assert parse_dice('100d6') is None and parse_dice('1d1') is None and parse_dice('fuego') is None
+    sheet = '| Arma | Ataque | Daño y tipo |\n|---|---|---|\n| Espada larga | +5 | 1d8+3 cortante |\n| Daga | -1 | 1d4 |\n'
+    assert attacks(sheet) == [('Espada larga', 5, '1d8+3'), ('Daga', -1, '1d4')]
+    assert bounce(0) == 0 and bounce(1) == 0 and bounce(.225) == 1 and 0 < bounce(.6) < bounce(.225)
+    old = {'estado': {'a': {'pg': 10, 'estados': ['Cegado']}}, 'turno': 'a', 'flechas': []}
+    new = {'estado': {'a': {'pg': 4, 'estados': ['Envenenado']}}, 'turno': 'b', 'flechas': [['b', 'a']]}
+    assert changes(old, new, mine='b') == [('daño', 'a', '-6'), ('estado', 'a', '+Envenenado'),
+                                           ('estado', 'a', '−Cegado'), ('turno', 'b', '¡Te toca!'), ('flecha', 'b', 'a')]
+    assert changes(new, new) == []
+
+
 def test_player_mirror_follows_master():
     """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
@@ -220,7 +234,8 @@ def test_player_mirror_follows_master():
         wrong = Cliente(Path(tmp) / 'mal', lambda *a: seen.append(a), notes.append)
         wrong.conectar('127.0.0.1', 'Ana', 'otra', server.tcp.serverPort())
         assert wait(lambda: any('incorrectos' in n for n in notes)) and not seen
-        client = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append)
+        rolled = []
+        client = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append, lambda *a: rolled.append(a))
         client.conectar('127.0.0.1', 'Ana', 'secreto', server.tcp.serverPort())
         assert wait(lambda: seen)
         mirror, v = seen[-1]
@@ -232,6 +247,9 @@ def test_player_mirror_follows_master():
         (mirror / 'mis-notas' / 'Mía.md').write_text('solo mía', encoding='utf-8')
         client.pide({'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
         assert wait(lambda: asked) and asked[0] == ('Ana', {'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
+        server.difunde({'tipo': 'dado', 'quien': 'personajes/Elfa.md', 'caras': 20, 'tiradas': [17], 'total': 20,
+                        'texto': 'Ana tira 1d20+3: 17 +3 = 20'})
+        assert wait(lambda: rolled) and rolled[0] == ('personajes/Elfa.md', 20, [17], 20)
         project.char_state('personajes/Elfa.md')['pg'] = 3  # cambio en vivo
         project.note_view['Pista'] = []  # el máster deja de enseñarla
         server.publicar(project.folder, lambda u: vista(project, image, 'personajes/Elfa.md', True, u), project.players)
@@ -265,5 +283,6 @@ if __name__ == '__main__':
     test_separate_pulls_overlapping_labels_apart()
     test_network_paths_and_lines()
     test_resources_follow_the_sheet_and_rests()
+    test_dice_attacks_and_what_to_animate()
     test_player_mirror_follows_master()
     print('ok')

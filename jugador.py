@@ -5,12 +5,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QStackedWidget, QTextBrowser, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
+                               QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+                               QTextBrowser, QWidget)
 
 from marco import attach_frame
-from mesa import PROJECTS, Board, Project, Stage, linkify, paint_backdrop, panel, write_atomic
+from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, linkify, paint_backdrop,
+                  panel, parse_dice, write_atomic)
 from red import PUERTO, Cliente
 
 MIRRORS = PROJECTS / 'Partidas'
@@ -53,7 +55,7 @@ class Jugador(QMainWindow):
         self.setCentralWidget(central)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
         self.setContentsMargins(24, 22, 24, 24)
-        self.client = Cliente(MIRRORS, self.ver, self.status.setText)
+        self.client = Cliente(MIRRORS, self.ver, self.status.setText, self.dado)
 
     # ---------- notas: las suyas (se escriben) y las que el máster enseña (solo leer) ----------
 
@@ -170,9 +172,77 @@ class Jugador(QMainWindow):
             rests.addWidget(button)
             self.rest_buttons.append(button)
         lay.addLayout(rests)
+        # Acciones: la tirada la hace el máster y todos ven el dado botar desde tu tarjeta.
+        self.actions = QWidget(visible=False)
+        grid = QGridLayout(self.actions)
+        grid.setContentsMargins(0, 0, 0, 0)
+        attack = QPushButton('⚔ Atacar…')
+        attack.setToolTip('Eliges objetivo y arma; el máster decide si golpea')
+        attack.clicked.connect(self.ask_attack)
+        grid.addWidget(attack, 0, 0, 1, 2)
+        self.dice_count = QSpinBox(minimum=1, maximum=20, suffix=' dados')
+        self.dice_mod = QSpinBox(minimum=-20, maximum=20, prefix='mod ')
+        grid.addWidget(self.dice_count, 0, 2, 1, 1)
+        grid.addWidget(self.dice_mod, 0, 3, 1, 1)
+        for k, sides in enumerate(DICE):
+            button = QPushButton(f'd{sides}')
+            button.clicked.connect(lambda _=False, n=sides: self.roll_dice(n))
+            grid.addWidget(button, 1 + k // 4, k % 4)
+        lay.addWidget(self.actions)
         self.sheet = QTextBrowser(openLinks=False)
         lay.addWidget(self.sheet, 1)
         return box
+
+    def roll_dice(self, sides):
+        mod = self.dice_mod.value()
+        self.client.pide({'tipo': 'tirada', 'dados': f"{self.dice_count.value()}d{sides}{f'{mod:+d}' if mod else ''}"})
+
+    def ask_attack(self):
+        """Objetivo (de la mesa) y arma (de la tabla de ataques de tu ficha, o a mano). Tira el máster."""
+        v, mine = self.vista, self.vista['mio']
+        targets = [rel for rel in v['personajes'] if rel != mine]
+        if not targets:
+            self.status.setText('No hay a quién atacar en la mesa.')
+            return
+        try:
+            weapons = attacks((self.carpeta / mine).read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError):
+            weapons = []
+        dialog = QDialog(self, windowTitle='Atacar')
+        form = QFormLayout(dialog)
+        target = QComboBox()
+        for rel in targets:
+            target.addItem(Path(rel).stem, rel)
+        weapon = QComboBox()
+        weapon.addItems([w for w, _, _ in weapons] + ['Otro'])
+        bonus = QSpinBox(minimum=-20, maximum=30, prefix='+ ')
+        damage = QLineEdit(placeholderText='1d8+3')
+
+        def pick(index):
+            if index < len(weapons):
+                bonus.setValue(weapons[index][1])
+                damage.setText(weapons[index][2])
+
+        weapon.currentIndexChanged.connect(pick)
+        pick(0)
+        for label, widget in (('Objetivo:', target), ('Arma:', weapon), ('Para golpear:', bonus), ('Daño:', damage)):
+            form.addRow(label, widget)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('⚔ Atacar')
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if damage.text().strip() and not parse_dice(damage.text()):
+            self.status.setText(f'«{damage.text()}» no es una tirada de daño (p. ej. 1d8+3).')
+            return
+        self.client.pide({'tipo': 'ataque', 'objetivo': target.currentData(), 'bonificador': bonus.value(),
+                          'daño': damage.text().strip(), 'arma': weapon.currentText() if weapon.currentText() != 'Otro' else ''})
+        self.status.setText(f'Atacas a {target.currentText()}: espera a que el máster decida…')
+
+    def dado(self, quien, caras, tiradas, total):
+        self.board.effects.throw(quien, caras, tiradas, str(total))
 
     def ask_rest(self, kind):
         self.client.pide({'tipo': 'descanso', 'cual': kind})
@@ -185,6 +255,7 @@ class Jugador(QMainWindow):
         mine = v['mio']
         for button in self.rest_buttons:
             button.setVisible(bool(mine))
+        self.actions.setVisible(bool(mine))
         if not mine:
             self.sheet_title.setText('<b>Sin personaje</b>')
             self.sheet.setMarkdown('El máster aún no te ha dado personaje (en su ficha: Jugadores → Lo lleva).')
@@ -236,6 +307,7 @@ class Jugador(QMainWindow):
         self.client.conectar(address, nombre.text().strip(), clave.text(), int(port) if port.isdigit() else PUERTO)
 
     def ver(self, carpeta, vista):
+        old = self.vista if self.carpeta == carpeta else None
         self.carpeta, self.vista = carpeta, vista
         self.new_button.setEnabled(True)
         project = Project(carpeta)
@@ -244,6 +316,28 @@ class Jugador(QMainWindow):
         self.board.set_cards([(rel, project.char_state(rel)) for rel in project.characters],
                              lambda: None, lambda _: None)
         self.board.set_initiative(vista.get('iniciativa', False))
+        self.board.arrows = [tuple(x) for x in vista.get('flechas', [])]
         self.board.set_current(vista.get('turno'))
         self.refresh_notes()
         self.show_sheet()
+        self.animate(changes(old, vista, vista['mio']) if old else [])
+
+    def animate(self, found):
+        """Cada cosa que hace el máster sale con su animación: daño, curación, estados, flechas y turno."""
+        fx, colors = self.board.effects, self.colors
+        for kind, rel, text in found:
+            if kind == 'daño':
+                fx.flash(rel, ATTACK)
+                fx.float_text(rel, text, ATTACK)
+            elif kind == 'cura':
+                fx.flash(rel, HEAL)
+                fx.float_text(rel, text, HEAL)
+            elif kind == 'estado':
+                fx.float_text(rel, text, colors.accent)
+            elif kind == 'flecha':
+                self.board.grow_arrow(rel, text)
+            elif kind == 'turno':
+                fx.float_text(rel, text, GOLD if text == '¡Te toca!' else colors.text, big=True)
+                if text == '¡Te toca!':
+                    self.status.setText('¡Te toca!')
+                    QApplication.alert(self)  # parpadea en la barra de tareas si la ventana está detrás

@@ -59,7 +59,7 @@ def sees(who, user):
     return '*' in who or user in who
 
 
-def vista(project, escena, turno, iniciativa, usuario):
+def vista(project, escena, turno, iniciativa, usuario, flechas=()):
     """Lo que ve un jugador: la escena proyectada, la mesa de personajes (los marcados en el Reparto), su personaje,
     y las fichas y notas que el máster le enseña. Nada de quién ve qué: eso es del máster."""
     state = project.char_state
@@ -70,6 +70,7 @@ def vista(project, escena, turno, iniciativa, usuario):
     return {'escena': escena if segura(escena) else '', 'personajes': rels,
             'estado': {rel: {k: v for k, v in state(rel).items() if k != 'ven'} for rel in rels + [mine] if rel},
             'turno': turno if turno in rels else None, 'iniciativa': bool(iniciativa), 'mio': mine,
+            'flechas': [[a, t] for a, t in flechas if a in rels and t in rels],
             'fichas': sheets, 'notas': sorted(f"notas/{name.replace('/', '-')}.md" for name, who in project.note_view.items()
                                               if sees(who, usuario))}
 
@@ -179,8 +180,14 @@ class Servidor:
         elif m.get('tipo') == 'tengo' and isinstance(m.get('archivos'), dict):
             c['tiene'] = {k: v for k, v in m['archivos'].items() if isinstance(k, str) and isinstance(v, str)}
             self.envia_vista(s, c)
-        elif c['tiene'] is not None and m.get('tipo') in ('recurso', 'descanso'):
+        elif c['tiene'] is not None and m.get('tipo') in ('recurso', 'descanso', 'tirada', 'ataque'):
             self.pedir(c['nombre'], m)
+
+    def difunde(self, mensaje):
+        """A todos los que ya están dentro (p. ej. una tirada: todos ven el dado)."""
+        for s, c in self.clientes.items():
+            if c['tiene'] is not None:
+                envia(s, mensaje)
 
     def avisa(self, usuario, texto):
         for s, c in self.clientes.items():
@@ -233,10 +240,11 @@ class Servidor:
 
 
 class Cliente:
-    """En la app del jugador. Guarda el espejo en raiz/<partida>.mesa y llama a al_ver(carpeta, vista)."""
+    """En la app del jugador. Guarda el espejo en raiz/<partida>.mesa y llama a al_ver(carpeta, vista);
+    al_dado(quien, caras, tiradas, total) cuando alguien tira."""
 
-    def __init__(self, raiz, al_ver, avisar):
-        self.raiz, self.al_ver, self.avisar = Path(raiz), al_ver, avisar
+    def __init__(self, raiz, al_ver, avisar, al_dado=lambda *a: None):
+        self.raiz, self.al_ver, self.avisar, self.al_dado = Path(raiz), al_ver, avisar, al_dado
         self.carpeta, self.buf, self.hola = None, bytearray(), {}
         self.sock = QTcpSocket()
         self.sock.connected.connect(lambda: envia(self.sock, self.hola))
@@ -283,6 +291,12 @@ class Cliente:
             envia(self.sock, {'tipo': 'tengo', 'archivos': manifiesto(self.carpeta)})
         elif tipo == 'archivo' and self.carpeta and segura(m.get('ruta')):
             escribe(self.carpeta / m['ruta'], base64.b64decode(m['datos'], validate=True))
+        elif tipo == 'dado':
+            tiradas, quien = m['tiradas'], m.get('quien')
+            if not (quien is None or segura(quien)) or not all(isinstance(x, int) for x in tiradas[:20]):
+                raise ValueError('tirada rara')
+            self.avisar(str(m.get('texto', '')))
+            self.al_dado(quien, int(m['caras']), tiradas[:20], int(m['total']))
         elif tipo == 'borra' and self.carpeta and isinstance(m.get('rutas'), list):
             for rel in filter(segura, m['rutas']):
                 (self.carpeta / rel).unlink(missing_ok=True)

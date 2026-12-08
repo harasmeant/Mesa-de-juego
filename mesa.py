@@ -18,7 +18,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import (QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
+                            QVariantAnimation)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette,
                            QIntValidator, QKeySequence, QPen, QPixmap, QShortcut)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -277,6 +278,49 @@ def roll(count, sides, modifier=0, rng=random):
     return rolls, sum(rolls) + modifier
 
 
+def parse_dice(text):
+    """«2d6+3» → (2, 6, 3); None si no es una tirada razonable (hasta 20 dados de 2 a 100 caras)."""
+    m = DICE_EXPR.match((text or '').replace(' ', '').lower())
+    if not m or not 1 <= int(m.group(1) or 1) <= 20 or not 2 <= int(m.group(2)) <= 100:
+        return None
+    return int(m.group(1) or 1), int(m.group(2)), int(m.group(3) or 0)
+
+
+ATTACK_ROW = re.compile(r'^\|\s*([^|]+?)\s*\|\s*([+-]\s*\d+)\s*\|\s*(\d*d\d+(?:\s*[+-]\s*\d+)?)', re.M)
+
+
+def attacks(text):
+    """Ataques de la tabla de la ficha («| Espada larga | +5 | 1d8+3 cortante |») → [(arma, bonificador, daño)]."""
+    return [(m[1], int(m[2].replace(' ', '')), m[3].replace(' ', '')) for m in ATTACK_ROW.finditer(text)]
+
+
+def changes(old, new, mine=None):
+    """Qué animar entre dos vistas: [(tipo, personaje, texto)] con tipo daño, cura, estado, turno o flecha
+    (en flecha, el texto es el objetivo)."""
+    out = []
+    before, after = (old or {}).get('estado', {}), new.get('estado', {})
+    for rel in after.keys() & before.keys():
+        delta = after[rel].get('pg', 0) - before[rel].get('pg', 0)
+        if delta:
+            out.append(('daño' if delta < 0 else 'cura', rel, f'{delta:+d}'))
+        was, now = before[rel].get('estados', []), after[rel].get('estados', [])
+        out += [('estado', rel, f'+{x}') for x in now if x not in was] + [('estado', rel, f'−{x}') for x in was if x not in now]
+    if new.get('turno') and new.get('turno') != (old or {}).get('turno'):
+        out.append(('turno', new['turno'], '¡Te toca!' if new['turno'] == mine else f"Turno de {Path(new['turno']).stem}"))
+    seen = {tuple(x) for x in (old or {}).get('flechas', [])}
+    out += [('flecha', a, t) for a, t in new.get('flechas', []) if (a, t) not in seen]
+    return out
+
+
+def bounce(p):
+    """Altura (0 a 1) de un dado que bota cada vez menos y se para, para p de 0 a 1."""
+    for a, b, h in ((0, .45, 1), (.45, .72, .4), (.72, .88, .15), (.88, 1, .05)):
+        if p <= b:
+            u = (p - a) / (b - a)
+            return h * 4 * u * (1 - u)
+    return 0
+
+
 RESOURCE = re.compile(r'^\s*[-*]\s*\**([^:*\n]+?)\**:\**\s*(\d+)\s*/\s*(\d+)\s*(?:\((corto|largo)\))?', re.M)
 
 
@@ -459,9 +503,19 @@ class StagePainting:
 
     def __init__(self):
         super().__init__()
-        self.pixmap = QPixmap()
+        self.pixmap, self.old, self.path, self.fade = QPixmap(), QPixmap(), None, 1.0
+        # Cambio de escena con fundido: la vieja se va mientras entra la nueva.
+        self.fader = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=450)
+        self.fader.valueChanged.connect(self.set_fade)
+
+    def set_fade(self, value):
+        self.fade = value
+        self.update()
 
     def show_image(self, path):
+        if str(path) != self.path:  # la misma escena otra vez (p. ej. al tocar la música) no se funde
+            self.old, self.path = self.pixmap, str(path)
+            self.fader.start()
         self.pixmap = QPixmap(str(path))
         self.update()
 
@@ -470,11 +524,12 @@ class StagePainting:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self.letterbox:
             painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        if not self.pixmap.isNull():
-            size = self.pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            target = QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
-                           size.width(), size.height())
-            painter.drawPixmap(target, self.pixmap)
+        for pixmap, opacity in ((self.old, 1 - self.fade), (self.pixmap, self.fade)):
+            if not pixmap.isNull() and opacity > 0:
+                size = pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                painter.setOpacity(opacity)
+                painter.drawPixmap(QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
+                                         size.width(), size.height()), pixmap)
 
 
 class Stage(StagePainting, QWidget):
@@ -694,7 +749,8 @@ class Overlay(QWidget):
         b = self.board
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        arrows = [(self.centre(a), self.centre(t)) for a, t in b.arrows if a in b.cards and t in b.cards]
+        arrows = [(self.centre(a), self.centre(a) + (self.centre(t) - self.centre(a)) * b.growth(a, t))
+                  for a, t in b.arrows if a in b.cards and t in b.cards]
         if self.drag and b.current in b.cards:
             arrows.append((self.centre(b.current), QPointF(self.drag)))
         for start, end in arrows:
@@ -727,6 +783,127 @@ class Overlay(QWidget):
             self.board.on_attack(target)
 
 
+GOLD, HEAL = QColor('#d9a93a'), QColor('#4caf6a')
+CORNERS = {4: 3, 6: 4, 8: 4, 10: 4, 12: 5, 20: 6, 100: 6}  # silueta de cada dado vista desde arriba
+
+
+class Effects(QWidget):
+    """Animaciones encima de la mesa: dados que botan desde una tarjeta, números que suben y destellos.
+    Un solo reloj para todo; se para cuando no queda nada que mover."""
+    ROLL, HOLD, GROW = 1300, 2600, 450
+
+    def __init__(self, board):
+        super().__init__(board)
+        self.board, self.items = board, []
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.clock = QElapsedTimer()
+        self.clock.start()
+        self.timer = QTimer(self, interval=16)
+        self.timer.timeout.connect(self.tick)
+
+    def now(self):
+        return self.clock.elapsed()
+
+    def add(self, item, life):
+        self.items.append(item | {'t0': self.now(), 'life': life})
+        self.raise_()
+        self.timer.start()
+
+    def tick(self):
+        now = self.now()
+        self.items = [i for i in self.items if now - i['t0'] < i['life']]
+        growing = any(now - t < self.GROW for t in self.board.arrow_birth.values())
+        self.update()
+        self.board.redraw()
+        if not self.items and not growing:
+            self.timer.stop()
+
+    def anchor(self, rel):
+        card = self.board.cards.get(rel)
+        return QPointF(card.geometry().center()) if card else QPointF(self.width() / 2, self.height() / 3)
+
+    def throw(self, rel, sides, results, label, rng=random):
+        """Un dado por resultado (hasta 6) sale de la tarjeta de rel, bota y se para en su número."""
+        start = self.anchor(rel)
+        for k, value in enumerate(results[:6]):
+            angle, dist = rng.uniform(0, 2 * math.pi), rng.uniform(140, 260)
+            end = start + QPointF(math.cos(angle) * dist, math.sin(angle) * dist)
+            end = QPointF(max(50, min(end.x(), self.width() - 50)), max(50, min(end.y(), self.height() - 50)))
+            crit = None
+            if sides == 20 and len(results) == 1 and value in (1, 20):
+                crit = GOLD if value == 20 else ATTACK
+            self.add({'kind': 'die', 'from': start, 'to': end, 'sides': sides, 'value': value, 'crit': crit,
+                      'label': label if k == 0 else '', 'seed': rng.randrange(1000)}, self.ROLL + self.HOLD)
+
+    def float_text(self, rel, text, color, big=False):
+        self.add({'kind': 'text', 'rel': rel, 'text': text, 'color': QColor(color), 'big': big}, 2200 if big else 1600)
+
+    def flash(self, rel, color):
+        self.add({'kind': 'flash', 'rel': rel, 'color': QColor(color)}, 700)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        now, colors = self.now(), self.board.colors
+        for item in self.items:
+            t = now - item['t0']
+            fade = min(1.0, (item['life'] - t) / 400)
+            if item['kind'] == 'flash' and item['rel'] in self.board.cards:
+                color = QColor(item['color'])
+                color.setAlpha(int(140 * (1 - t / item['life'])))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawRoundedRect(QRectF(self.board.cards[item['rel']].geometry()).adjusted(-4, -4, 4, 4), 12, 12)
+            elif item['kind'] == 'text':
+                p = t / item['life']
+                g = self.board.cards[item['rel']].geometry() if item['rel'] in self.board.cards else None
+                centre = QPointF(g.center().x(), g.top() + 20) if g else QPointF(self.width() / 2, self.height() / 3)
+                centre.setX(max(200, min(centre.x(), self.width() - 200)))  # que no se corte en el borde
+                font = painter.font()
+                font.setPointSizeF(30 if item['big'] else 18)
+                font.setBold(True)
+                painter.setFont(font)
+                painter.setOpacity(fade)
+                box = QRectF(centre.x() - 200, centre.y() - 60 * p - 30, 400, 60)
+                painter.setPen(QColor(colors.shade))
+                painter.drawText(box.translated(2, 2), Qt.AlignmentFlag.AlignCenter, item['text'])
+                painter.setPen(item['color'])
+                painter.drawText(box, Qt.AlignmentFlag.AlignCenter, item['text'])
+                painter.setOpacity(1)
+            elif item['kind'] == 'die':
+                self.paint_die(painter, item, t, fade)
+
+    def paint_die(self, painter, item, t, fade):
+        p = min(1.0, t / self.ROLL)
+        ease = 1 - (1 - p) ** 2
+        pos = item['from'] + (item['to'] - item['from']) * ease - QPointF(0, 110 * bounce(p))
+        rolling = p < 1
+        face = 1 + (t // 70 + item['seed']) % item['sides'] if rolling else item['value']
+        size = 30 * (1.4 if item['crit'] and not rolling else 1)
+        n = CORNERS.get(item['sides'], 6)
+        turn = (1 - p) ** 2 * 900 + (45 if item['sides'] in (8, 10) else 0)
+        shape = QPainterPath()
+        for k in range(n):
+            a = math.radians(turn + 360 * k / n - 90)
+            point = pos + QPointF(math.cos(a) * size, math.sin(a) * size)
+            shape.moveTo(point) if k == 0 else shape.lineTo(point)
+        shape.closeSubpath()
+        colors = self.board.colors
+        painter.setOpacity(fade)
+        painter.fillPath(shape.translated(3, 4), QColor(0, 0, 0, 90))  # sombra
+        painter.fillPath(shape, item['crit'] if item['crit'] and not rolling else QColor(colors.text))
+        painter.strokePath(shape, QPen(QColor(colors.accent), 2))
+        font = painter.font()
+        font.setPointSizeF(16 if size < 40 else 22)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(colors.base))
+        painter.drawText(QRectF(pos.x() - size, pos.y() - size, 2 * size, 2 * size), Qt.AlignmentFlag.AlignCenter, str(face))
+        if not rolling and item['label']:
+            pill(painter, pos + QPointF(0, size + 22), item['label'], colors)
+        painter.setOpacity(1)
+
+
 def arrow(painter, start, end):
     """Flecha de ataque: hasta el borde de la punta, con cabeza triangular."""
     line = end - start
@@ -754,10 +931,21 @@ class Board(QWidget):
         # Combate: quién tiene el turno y lo dibujado en la ronda.
         self.current, self.arrows, self.defending, self.notes, self.on_attack = None, [], set(), {}, None
         self.overlay = Overlay(self)
+        self.effects = Effects(self)
+        self.arrow_birth = {}  # (atacante, objetivo) → cuándo salió la flecha: crece desde el atacante
         self.setMinimumSize(1100, 700)
 
     def resizeEvent(self, event):
         self.overlay.setGeometry(self.rect())
+        self.effects.setGeometry(self.rect())
+
+    def growth(self, attacker, target):
+        born = self.arrow_birth.get((attacker, target))
+        return 1.0 if born is None else min(1.0, (self.effects.now() - born) / Effects.GROW)
+
+    def grow_arrow(self, attacker, target):
+        self.arrow_birth[(attacker, target)] = self.effects.now()
+        self.effects.timer.start()
 
     def set_attacking(self, on):
         self.overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not on)
@@ -784,6 +972,7 @@ class Board(QWidget):
             if on:
                 card.raise_()
         self.overlay.raise_()
+        self.effects.raise_()
         self.redraw()
 
     def redraw(self):
@@ -802,6 +991,7 @@ class Board(QWidget):
             card.show()
             self.cards[rel] = card
         self.overlay.raise_()
+        self.effects.raise_()
         self.set_current(self.current)
         self.set_links(self.links)
 
@@ -1687,36 +1877,105 @@ class Mesa(QMainWindow):
             scene = self.scene()
             args = (self.project, '' if scene is self.default_scene else scene['image'],
                     self.combat.current() if self.combat else None, self.initiative.isChecked())
-            self.server.publicar(self.project.folder, lambda user: vista(*args, user), self.project.players)
+            arrows = list(self.board.arrows)
+            self.server.publicar(self.project.folder, lambda user: vista(*args, user, arrows), self.project.players)
 
     def player_request(self, user, message):
-        """Lo que pide un jugador sobre su personaje: gastar o recuperar un recurso, o descansar (el máster decide)."""
+        """Lo que pide un jugador: tirar dados o atacar (tira el máster, todos lo ven; el ataque lo acepta el máster),
+        gastar o recuperar un recurso de su personaje, o descansar (el máster decide)."""
         rel = next((r for r in self.project.characters if self.project.char_state(r)['jugador'] == user), None)
+        who = f'{user} ({self.name(rel)})' if rel else user
+        kind = message.get('tipo')
+        if kind == 'tirada':
+            dice = parse_dice(str(message.get('dados', '')))
+            if dice:
+                self.announce_roll(user, rel, *dice, f"{who} tira {message['dados']}")
+            return
+        if kind == 'ataque':
+            self.player_attack(user, rel, who, message)
+            return
         try:
             text = self.project.path(rel).read_text(encoding='utf-8')
         except (TypeError, OSError, UnicodeDecodeError):  # sin personaje, o ficha que no es texto
             return
         state = self.project.char_state(rel)
         sync_resources(state, text)
-        if message.get('tipo') == 'recurso':
+        if kind == 'recurso':
             value, name = message.get('valor'), message.get('nombre')
             if name not in state['recursos'] or not isinstance(value, int) or not 0 <= value <= state['recursos'][name][1]:
                 return
             state['recursos'][name][0] = value
+            self.resources_changed(rel)
         elif message.get('cual') in ('corto', 'largo'):
-            kind = message['cual']
-            answer = QMessageBox.question(self, 'Descanso', f'{user} quiere hacer un descanso {kind} con {self.name(rel)}. '
-                                          '¿Lo permites?')
-            if answer != QMessageBox.StandardButton.Yes:
-                self.server and self.server.avisa(user, f'El máster no permite el descanso {kind}.')
-                return
-            rest(state, text, kind)
-            self.server and self.server.avisa(user, f'Descanso {kind} hecho.')
-        else:
-            return
+            rest_kind = message['cual']
+
+            def accept():
+                rest(state, self.project.path(rel).read_text(encoding='utf-8'), rest_kind)
+                self.tell(user, f'Descanso {rest_kind} hecho.')
+                self.resources_changed(rel)
+
+            self.ask_master(f'{who} quiere hacer un descanso {rest_kind}.', accept,
+                            lambda: self.tell(user, f'El máster no permite el descanso {rest_kind}.'))
+
+    def resources_changed(self, rel):
         if rel in self.board.cards:
             self.board.cards[rel].refresh()
         self.card_changed()
+
+    def tell(self, user, text):
+        if self.server:
+            self.server.avisa(user, text)
+
+    def ask_master(self, text, on_yes, on_no):
+        """Pregunta al máster sin parar la mesa: varias peticiones pueden esperar a la vez."""
+        box = QMessageBox(QMessageBox.Icon.Question, 'Petición de un jugador', text,
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box.button(QMessageBox.StandardButton.Yes).setText('Aceptar')
+        box.button(QMessageBox.StandardButton.No).setText('Rechazar')
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.setModal(False)
+        box.finished.connect(lambda _: (on_yes if box.clickedButton() is box.button(QMessageBox.StandardButton.Yes)
+                                        else on_no)())
+        box.show()
+
+    def announce_roll(self, user, rel, count, sides, mod, why):
+        """Tira el máster (nadie puede trucarla) y todos ven el dado botando desde la tarjeta de quien tira."""
+        rolls, total = roll(count, sides, mod)
+        special = ' · ¡crítico!' if (count, sides, rolls[0]) == (1, 20, 20) else \
+            ' · pifia' if (count, sides, rolls[0]) == (1, 20, 1) else ''
+        text = f"{why}: {' + '.join(map(str, rolls))}{f' {mod:+d}' if mod else ''} = {total}{special}"
+        self.board.effects.throw(rel, sides, rolls, str(total))
+        if self.server:
+            self.server.difunde({'tipo': 'dado', 'quien': rel, 'caras': sides, 'tiradas': rolls, 'total': total,
+                                 'texto': text})
+        self.dice_history.insertItem(0, text)
+        self.log(text)
+        return rolls, total
+
+    def player_attack(self, user, rel, who, message):
+        target, bonus, damage = message.get('objetivo'), message.get('bonificador'), message.get('daño', '')
+        if not rel or target not in self.board.cards or target == rel or not isinstance(bonus, int) \
+                or not -20 <= bonus <= 30:
+            self.tell(user, 'Ese ataque no se puede: el objetivo tiene que estar en la mesa.')
+            return
+        weapon = ' '.join(str(message.get('arma', '')).split())[:40]
+        rolls, total = self.announce_roll(user, rel, 1, 20, bonus, f"{who} ataca a {self.name(target)}"
+                                          + (f' con {weapon}' if weapon else ''))
+        dice = parse_dice(str(damage))
+        hurt = roll(*dice)[1] if dice else 0
+        hurt = hurt * 2 if rolls[0] == 20 else hurt  # shortcut: el crítico dobla el total, no solo los dados
+        hurt_text = f' · daño {hurt} ({damage})' if dice else ''
+
+        def accept():
+            self.attack(target, rel, max(hurt, 0))
+            self.tell(user, f'El máster acepta tu ataque a {self.name(target)}.')
+
+        def reject():
+            self.log(f'{self.name(rel)} no golpea a {self.name(target)}')
+            self.tell(user, f'Tu ataque a {self.name(target)} no golpea.')
+
+        self.ask_master(f'{who} ataca a {self.name(target)}: {total} para golpear{hurt_text}.\n¿Golpea?',
+                        accept, reject)
 
     def visibility_menu(self, menu, who, on_change, owner=None):
         """Menú «quién ve esto»: Todos o jugadores sueltos; con owner, también quién lleva el personaje."""
@@ -2000,10 +2259,13 @@ class Mesa(QMainWindow):
 
     def log(self, text):
         """Al panel y al archivo del combate, que se reescribe entero en cada línea (es corto)."""
-        line = f'R{self.combat.round} · {text}'
-        self.combat_log.append(line)
+        line = f'R{self.combat.round} · {text}' if self.combat else text  # fuera de combate: solo al panel
         self.log_view.addItem(line)
         self.log_view.scrollToBottom()
+        self.log_panel.setVisible(True)
+        if not self.combat:
+            return
+        self.combat_log.append(line)
         try:
             self.combat_file.parent.mkdir(exist_ok=True)
             write_atomic(self.combat_file, f'# {self.combat_file.stem}\n\n' + '\n'.join(f'- {x}' for x in self.combat_log) + '\n')
@@ -2042,14 +2304,16 @@ class Mesa(QMainWindow):
             self.log(f'— Ronda {self.combat.round}: ' + ' → '.join(self.name(r) for r in self.combat.order()) + ' —')
         self.show_turn()
 
-    def attack(self, target):
-        attacker = self.combat.current()
+    def attack(self, target, attacker=None, damage=0):
+        """Ataque del que tiene el turno (herramienta ⚔) o de un jugador que el máster aceptó (con su daño tirado)."""
+        attacker = attacker or self.combat.current()
         self.attack_tool.setChecked(False)
         damage, ok = QInputDialog.getInt(self, 'Ataque', f'Daño de {self.name(attacker)} a {self.name(target)} '
-                                         '(0 = falla):', 0, 0, 999)
+                                         '(0 = falla):', damage, 0, 999)
         if not ok:
             return
         self.board.arrows.append((attacker, target))
+        self.board.grow_arrow(attacker, target)
         state = self.project.char_state(target)
         apply_hp(state, -damage)
         self.board.cards[target].refresh()

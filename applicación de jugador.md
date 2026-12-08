@@ -48,7 +48,7 @@ Máster (mesa.py)  ── QTcpServer, puerto 47470 ──►  Jugador (mesa.py -
 
 1. **Espejo** ✅: conectar con usuario y contraseña, sincronizar la copia y ver la escena y el tablero en vivo (solo mirar).
 2. **La pantalla del jugador** ✅: tres columnas (notas, mapa y su ficha), sus notas propias, los recursos con sus contadores, los descansos corto y largo, y «Mostrar a los jugadores» en fichas y notas.
-3. **Acciones y animaciones**: Atacar con tirada a la vista, Aceptar/Rechazar del máster, tiradas libres, el dado que bota desde la tarjeta, las animaciones de PG, estados, flechas y turno, y el aviso de «te toca».
+3. **Acciones y animaciones** ✅: Atacar con tirada a la vista, Aceptar/Rechazar del máster, tiradas libres, el dado que bota desde la tarjeta, las animaciones de PG, estados, flechas y turno, y el aviso de «te toca».
 4. **Más adelante**: mover la propia ficha en el mapa, editar la propia ficha (el máster aprueba), chat y el visor de mapas cuando esté hecho, que se enviaría igual que las escenas.
 
 ## Seguridad
