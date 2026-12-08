@@ -206,6 +206,25 @@ def test_simultaneous_turns_resolve_together():
     assert v.take() == [] and v.prepare('b', {'texto': 'y'}) and v.round == 2  # la primera acción abre ronda nueva
 
 
+def test_players_see_only_the_branches_they_know():
+    from red import vista
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Project.create(Path(tmp) / 'Sesion.mesa')
+        a, b, c = 'personajes/A.md', 'personajes/B.md', 'personajes/C.md'
+        project.characters = [a, b, c]
+        for rel in project.characters:
+            project.char_state(rel)['mesa'] = True
+        project.char_state(a)['jugador'] = 'Ana'
+        links = [(a, b, 'Hermana de'), (c, a, 'Quiere muerta a'), (c, b, 'Hundió el barco de')]
+        assert vista(project, '', None, False, 'Ana', ramas=links)['ramas'] == [[a, b, 'Hermana de']]  # solo su ficha
+        project.link_view[f'{c}>{b}'] = ['Ana']  # el máster le enseña una suelta
+        assert [x[2] for x in vista(project, '', None, False, 'Ana', ramas=links)['ramas']] == ['Hermana de', 'Hundió el barco de']
+        project.char_state(c)['ven'] = ['*']  # ve la ficha de C: todas sus ramas
+        assert len(vista(project, '', None, False, 'Luis', ramas=links)['ramas']) == 2
+        project.save()
+        assert Project(project.folder).link_view == {f'{c}>{b}': ['Ana']}
+
+
 def test_player_mirror_follows_master():
     """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
@@ -298,5 +317,6 @@ if __name__ == '__main__':
     test_resources_follow_the_sheet_and_rests()
     test_dice_attacks_and_what_to_animate()
     test_simultaneous_turns_resolve_together()
+    test_players_see_only_the_branches_they_know()
     test_player_mirror_follows_master()
     print('ok')

@@ -59,7 +59,7 @@ def sees(who, user):
     return '*' in who or user in who
 
 
-def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), simultaneo=False):
+def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), simultaneo=False, ramas=()):
     """Lo que ve un jugador: la escena proyectada, la mesa de personajes (los marcados en el Reparto), su personaje,
     y las fichas y notas que el máster le enseña. Nada de quién ve qué: eso es del máster."""
     state = project.char_state
@@ -72,6 +72,9 @@ def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), si
             'turno': turno if turno in rels else None, 'iniciativa': bool(iniciativa), 'mio': mine,
             'flechas': [[a, t, label] for a, t, label in flechas if a in rels and t in rels],
             'listos': [rel for rel in listos if rel in rels], 'simultaneo': bool(simultaneo),
+            # Relaciones entre los de la mesa: las de las fichas que ve, y las que el máster enseña sueltas.
+            'ramas': [[src, dst, label] for src, dst, label in ramas if src in rels and dst in rels
+                      and (src in sheets or sees(project.link_view.get(f'{src}>{dst}', []), usuario))],
             'fichas': sheets, 'notas': sorted(f"notas/{name.replace('/', '-')}.md" for name, who in project.note_view.items()
                                               if sees(who, usuario))}
 

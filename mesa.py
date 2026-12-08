@@ -412,6 +412,9 @@ class Project:
         # Al espejo de un jugador nunca llegan: solo ve lo que el máster deja ver.
         self.players = dict(data.get('jugadores', {}))
         self.note_view = dict(data.get('notas_ven', {}))  # {nota: usuarios que la ven ('*' = todos)}
+        # Ramas que el máster enseña aparte de su ficha: {«origen>destino»: usuarios} (las relaciones son secretas
+        # salvo para quien ve la ficha donde están escritas).
+        self.link_view = dict(data.get('ramas_ven', {}))
         self.master_key = data.get('master', '')
 
     def char_state(self, rel):
@@ -430,7 +433,8 @@ class Project:
 
     def save(self):
         data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state,
-                'notas_pos': self.note_pos, 'jugadores': self.players, 'master': self.master_key, 'notas_ven': self.note_view}
+                'notas_pos': self.note_pos, 'jugadores': self.players, 'master': self.master_key, 'notas_ven': self.note_view,
+                'ramas_ven': self.link_view}
         write_atomic(self.folder / 'proyecto.json', json.dumps(data, ensure_ascii=False, indent=2))
 
     def free_path(self, sub, name):
@@ -1953,7 +1957,7 @@ class Mesa(QMainWindow):
             args = (self.project, '' if scene is self.default_scene else scene['image'],
                     self.combat.current() if self.combat else None, self.initiative.isChecked())
             extra = ([(a, t, self.board.arrow_labels.get((a, t), '')) for a, t in self.board.arrows],
-                     sorted(self.board.ready), isinstance(self.combat, Volley))
+                     sorted(self.board.ready), isinstance(self.combat, Volley), list(self.board.links))
             self.server.publicar(self.project.folder, lambda user: vista(*args, user, *extra), self.project.players)
 
     def player_request(self, user, message):
@@ -2168,6 +2172,22 @@ class Mesa(QMainWindow):
             self.save()
 
         self.visibility_menu(self.sheet_menu, state['ven'], change, owner=state['jugador'])
+        # Ramas de esta ficha: las ve quien ve la ficha; aquí se enseña una suelta a quien se quiera.
+        mine = [(dst, label) for src, dst, label in self.board.links if src == rel]
+        if mine and self.project.players:
+            self.sheet_menu.addSection('Ramas que ven aparte (sin ver la ficha)')
+            for dst, label in mine:
+                key = f'{rel}>{dst}'
+
+                def change_link(who=None, owner=None, key=key):
+                    if who:
+                        self.project.link_view[key] = who
+                    else:
+                        self.project.link_view.pop(key, None)
+                    self.save()
+
+                sub = self.sheet_menu.addMenu(f'{label} {self.name(dst)}'.strip())
+                self.visibility_menu(sub, self.project.link_view.get(key, []), change_link)
 
     def note_menu(self):
         name = self.note_pick.currentText()

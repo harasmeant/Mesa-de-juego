@@ -328,6 +328,7 @@ class Jugador(QMainWindow):
         self.stage.show_image(carpeta / vista['escena'] if vista['escena'] else self.wallpaper)
         self.board.set_cards([(rel, project.char_state(rel)) for rel in project.characters],
                              lambda: None, lambda _: None)
+        self.board.set_links([tuple(x) for x in vista.get('ramas', [])])
         self.board.set_initiative(vista.get('iniciativa', False))
         self.board.arrows = [tuple(x[:2]) for x in vista.get('flechas', [])]
         self.board.arrow_labels = {tuple(x[:2]): x[2] for x in vista.get('flechas', []) if len(x) > 2 and x[2]}
