@@ -265,6 +265,61 @@ def wikilink_labels(text):
     return list(found.items())
 
 
+INSIDE = re.compile(r'^##\s*Dentro\s*$', re.I | re.M)
+WHERE = re.compile(r'^\s*[-*]?\s*Está en\s*:(.*)$', re.I | re.M)
+
+
+def bags(notes):
+    """Bolsas (mochilas, bolsas de contención, un armario…): las notas con «## Dentro».
+    {bolsa: (dónde está, [objetos])}: dónde, el [[enlace]] de «- Está en: [[…]]» (un personaje, otra bolsa o un sitio);
+    objetos, las líneas «- …» de «## Dentro» ([[Espada larga]] enlaza con la nota del objeto)."""
+    found = {}
+    for name, text in notes.items():
+        inside = INSIDE.search(text)
+        if not inside:
+            continue
+        where = WHERE.search(text)
+        place = wikilinks(where.group(1)) if where else []
+        items = []
+        for line in text[inside.end():].splitlines():
+            if line.startswith('#'):
+                break
+            line = line.strip()
+            if line[:2] in ('- ', '* ') and line[2:].strip():
+                items.append(line[2:].strip())
+        found[name] = (place[0] if place else '', items)
+    return found
+
+
+def holder(bag, found, people):
+    """Quién lleva la bolsa (siguiendo bolsas dentro de bolsas), o None si se quedó en un sitio: no está disponible."""
+    seen = set()
+    while bag in found and bag not in seen:
+        seen.add(bag)
+        bag = found[bag][0]
+    return bag if bag in people else None
+
+
+def inventory(name, sheet, notes, people):
+    """Sección «## Bolsas» para la ficha de name: lo que lleva en cada bolsa, y los objetos que su ficha enlaza
+    pero se dejó en una bolsa que no lleva encima (no disponibles)."""
+    found = bags(notes)
+    carried = [b for b in found if holder(b, found, people) == name]
+    lines = []
+    for bag in carried:
+        where = found[bag][0]
+        lines += [f'**[[{bag}]]**' + (f' (dentro de [[{where}]])' if where != name else ''), '']
+        lines += [f'- {item}' for item in found[bag][1]] or ['- (vacía)']
+        lines.append('')
+    have = {t for b in carried for item in found[b][1] for t in wikilinks(item)}
+    wanted = set(wikilinks(sheet))
+    away = list(dict.fromkeys((t, b) for b in found if b not in carried for item in found[b][1]
+                              for t in wikilinks(item) if t in wanted and t not in have))
+    if away:
+        lines += ['**No lo lleva encima**', ''] + [f'- [[{t}]]: en [[{b}]]' for t, b in away]
+    return '\n\n## Bolsas\n\n' + '\n'.join(lines) if lines else ''
+
+
 def excerpt(text, size=90):
     """Primera línea de contenido de una nota, sin Markdown ni corchetes, para el mapa grande."""
     for line in text.splitlines():
@@ -1231,12 +1286,13 @@ class NoteMap(QWidget):
         super().__init__()
         self.colors, self.traits, self.on_open, self.on_move, self.detail = colors, traits, on_open, on_move, detail
         self.nodes, self.edges, self.people, self.current, self.saved, self.texts = [], [], set(), None, {}, {}
-        self.boxes, self.drag = {}, None
+        self.boxes, self.drag, self.bags, self.away = {}, None, set(), set()
 
-    def set_graph(self, nodes, edges, people, current, saved, texts):
-        """edges: [(origen, destino, texto)]; saved: {nombre: [fx, fy]}; texts: {nombre: extracto}."""
+    def set_graph(self, nodes, edges, people, current, saved, texts, bags=(), away=()):
+        """edges: [(origen, destino, texto)]; saved: {nombre: [fx, fy]}; texts: {nombre: extracto};
+        bags: las notas que son bolsas (borde dorado); away: bolsas y objetos que nadie lleva encima (apagados)."""
         self.nodes, self.edges, self.people, self.current = nodes, edges, people, current
-        self.saved, self.texts = saved, texts
+        self.saved, self.texts, self.bags, self.away = saved, texts, set(bags), set(away)
         self.update()
 
     def node_size(self, name):
@@ -1283,11 +1339,14 @@ class NoteMap(QWidget):
         for name, centre in spots.items():
             box = QRect(QPoint(), sizes[name])
             box.moveCenter(centre.toPoint())
-            painter.setPen(QPen(QColor(self.colors.text if name == self.current else self.colors.accent),
-                                2 if name == self.current else 1))
+            pen = QPen(QColor(self.colors.text if name == self.current else GOLD if name in self.bags else self.colors.accent),
+                       2 if name == self.current or name in self.bags else 1)
+            if name in self.away:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
             painter.setBrush(QColor(self.colors.hover if name in self.people else self.colors.panel))
             painter.drawRoundedRect(box, 8, 8)
-            painter.setPen(QColor(self.colors.text))
+            painter.setPen(QColor(self.colors.muted if name in self.away else self.colors.text))
             if self.detail and self.texts.get(name):
                 title = box.adjusted(12, 8, -12, 0)
                 title.setHeight(metrics.height())
@@ -1301,6 +1360,10 @@ class NoteMap(QWidget):
                 painter.drawText(box.adjusted(12, 12 + metrics.height(), -12, -6), Qt.TextFlag.TextWordWrap, self.texts[name])
             else:
                 painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+            if name in self.bags:  # el asa de la bolsa, encima de la etiqueta
+                painter.setPen(QPen(GOLD, 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawArc(QRectF(box.center().x() - 9, box.top() - 8, 18, 16), 0, 180 * 16)
             self.boxes[name] = box
         if not self.nodes:
             painter.setPen(QColor(self.colors.muted))
@@ -1573,19 +1636,65 @@ class Mesa(QMainWindow):
         else:
             self.open_note(name)
 
+    def note_texts(self):
+        return {p.stem: p.read_text(encoding='utf-8') for p in self.notes_dir().glob('*.md')} \
+            if self.notes_dir().is_dir() else {}
+
+    def people(self):
+        return {Path(rel).stem for rel in self.project.characters}
+
+    def sheet_markdown(self, path):
+        """Ficha .md con lo que lleva en sus bolsas al final."""
+        text = path.read_text(encoding='utf-8')
+        if self.project and path.parent == self.project.path('personajes'):
+            text += inventory(path.stem, text, self.note_texts(), self.people())
+        return linkify(text)
+
+    def bag_holders(self):
+        """{notas/bolsa.md: ficha de quien la lleva}: el jugador de ese personaje ve sus bolsas."""
+        found, people = bags(self.note_texts()), self.people()
+        return {f"notas/{b.replace('/', '-')}.md": f'personajes/{who}.md'
+                for b in found if (who := holder(b, found, people))}
+
     def refresh_note_map(self):
         if not self.project:
             return
-        notes = {p.stem: p.read_text(encoding='utf-8') for p in self.notes_dir().glob('*.md')} \
-            if self.notes_dir().is_dir() else {}
+        notes = self.note_texts()
         edges = [(name, target, label) for name, text in notes.items()
                  for target, label in wikilink_labels(text) if target != name]
         nodes = list(dict.fromkeys(list(notes) + [t for _, t, _ in edges]))
-        people = {Path(rel).stem for rel in self.project.characters}
+        people = self.people()
         texts = {name: excerpt(text) for name, text in notes.items()}
         texts |= {name: self.subtitles.get(f'personajes/{name}.md', '') for name in people}
+        found = bags(notes)
+        for bag, (where, items) in found.items():  # en el mapa grande: dónde está y qué lleva dentro
+            texts[bag] = excerpt(f"En [[{where or '?'}]]: " + ', '.join(items) if items else f"En [[{where or '?'}]], vacía")
+        away = {b for b in found if not holder(b, found, people)}
+        away |= {t for b in away for item in found[b][1] for t in wikilinks(item)}
         for view in (self.note_map, self.notes_full):
-            view.set_graph(nodes, edges, people, self.note_pick.currentText(), self.project.note_pos, texts)
+            view.set_graph(nodes, edges, people, self.note_pick.currentText(), self.project.note_pos, texts, found, away)
+
+    def new_bag(self):
+        """Nota de bolsa: quién la lleva y «## Dentro» con un objeto por línea."""
+        name, ok = QInputDialog.getText(self, 'Nueva bolsa', 'Nombre (Mochila de Brenna, Bolsa de contención…):')
+        if not (ok and name.strip()) or not self.project:
+            return
+        nobody = '(nadie: se queda en un sitio)'
+        who, ok = QInputDialog.getItem(self, 'Nueva bolsa', '¿Quién la lleva?', sorted(self.people()) + [nobody], 0, False)
+        if not ok:
+            return
+        path = self.note_path(name.strip())
+        if not path.is_file():
+            try:
+                self.notes_dir().mkdir(exist_ok=True)
+                place = '[[Sitio]]' if who == nobody else f'[[{who}]]'
+                write_atomic(path, f'# {name.strip()}\n\n- Está en: {place}\n\n## Dentro\n\n- [[Objeto]]\n')
+            except OSError as error:
+                self.statusBar().showMessage(f'No se pudo crear la bolsa: {error}')
+                return
+        self.show_view(0)
+        self.open_note(name.strip())
+        self.note_buttons['edit'].setChecked(True)
 
     def note_moved(self):
         """Una nota arrastrada en un mapa: se guarda y el otro mapa la pone en el mismo sitio."""
@@ -1597,7 +1706,8 @@ class Mesa(QMainWindow):
         """Tercera cara de la ventana (F7): el mapa de notas en grande, con un trozo de cada nota."""
         page, lay = panel()
         row = QHBoxLayout()
-        for text, slot in (('◀ Volver al mapa (F7)', lambda: self.show_view(0)), ('Nueva nota…', self.new_note)):
+        for text, slot in (('◀ Volver al mapa (F7)', lambda: self.show_view(0)), ('Nueva nota…', self.new_note),
+                           ('Nueva bolsa…', self.new_bag)):
             button = QPushButton(text)
             button.clicked.connect(slot)
             row.addWidget(button)
@@ -1976,7 +2086,7 @@ class Mesa(QMainWindow):
             args = (self.project, '' if scene is self.default_scene else scene['image'],
                     self.combat.current() if self.combat else None, self.initiative.isChecked())
             extra = ([(a, t, self.board.arrow_labels.get((a, t), '')) for a, t in self.board.arrows],
-                     sorted(self.board.ready), isinstance(self.combat, Volley), list(self.board.links))
+                     sorted(self.board.ready), isinstance(self.combat, Volley), list(self.board.links), self.bag_holders())
             self.server.publicar(self.project.folder, lambda user: vista(*args, user, *extra), self.project.players)
 
     def player_request(self, user, message):
@@ -2639,7 +2749,7 @@ class Mesa(QMainWindow):
             if text is None:
                 self.popup_view.setPlainText('Esta ficha se abre desde el mapa (F6 para volver).')
             elif path.suffix.lower() == '.md':
-                self.popup_view.setMarkdown(linkify(text))
+                self.popup_view.setMarkdown(self.sheet_markdown(path))
             else:
                 self.popup_view.setPlainText(text)
         except (OSError, UnicodeDecodeError) as error:
@@ -2676,7 +2786,7 @@ class Mesa(QMainWindow):
                 self.sheet_edit.setPlainText(path.read_text(encoding='utf-8'))
                 self.sheet_edit.blockSignals(False)
             elif suffix == '.md':
-                self.sheet.setMarkdown(linkify(path.read_text(encoding='utf-8')))
+                self.sheet.setMarkdown(self.sheet_markdown(path))
             elif suffix in TEXTS:
                 self.sheet.setPlainText(path.read_text(encoding='utf-8'))
             elif suffix in IMAGES:

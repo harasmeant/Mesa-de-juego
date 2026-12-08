@@ -33,7 +33,7 @@
 - **Estilo de combate:** Defensa
 
 ## Equipo
-Cota de malla, escudo con la gaviota de los Lanzagris, espada larga del padre, 4 jabalinas.
+Cota de malla, escudo con la gaviota de los Lanzagris, espada larga del padre, 4 [[Jabalinas]], [[Cuerda de seda]].
 **Monedas:** 12 po
 
 ## Recursos

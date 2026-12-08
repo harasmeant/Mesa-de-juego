@@ -225,6 +225,32 @@ def test_players_see_only_the_branches_they_know():
         assert Project(project.folder).link_view == {f'{c}>{b}': ['Ana']}
 
 
+def test_bags_say_what_each_one_carries():
+    from mesa import bags, holder, inventory
+    from red import vista
+    notes = {'Mochila de Brenna': '# Mochila\n\n- Está en: [[Brenna|la lleva]]\n\n## Dentro\n\n- [[Cuerda]] de 15 m\n- Antorcha\n',
+             'Bolsa de contención': '- Está en: [[Mochila de Brenna]]\n\n## Dentro\n- [[Poción]]\n\n## Notas\n- no cuenta\n',
+             'Armario': '- Está en: [[La Vela Gris]]\n## Dentro\n- [[Espada larga]]\n',
+             'La Vela Gris': 'Una posada.'}
+    found, people = bags(notes), {'Brenna', 'Tobin'}
+    assert set(found) == {'Mochila de Brenna', 'Bolsa de contención', 'Armario'}
+    assert found['Bolsa de contención'] == ('Mochila de Brenna', ['[[Poción]]'])
+    assert holder('Bolsa de contención', found, people) == 'Brenna'  # bolsa dentro de la mochila
+    assert holder('Armario', found, people) is None                   # se quedó en la posada
+    assert holder('Bucle', {'Bucle': ('Bucle', [])}, people) is None   # una bolsa dentro de sí misma no cuelga
+    text = inventory('Brenna', '## Equipo\n- [[Espada larga]]\n- [[Cuerda]]', notes, people)
+    assert '- [[Cuerda]] de 15 m' in text and '(dentro de [[Mochila de Brenna]])' in text
+    assert '- [[Espada larga]]: en [[Armario]]' in text   # la enlaza su ficha pero no la lleva
+    assert inventory('Tobin', '', notes, people) == ''
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Project.create(Path(tmp) / 'Sesion.mesa')
+        project.characters = ['personajes/Brenna.md']
+        project.char_state('personajes/Brenna.md')['jugador'] = 'Ana'
+        holders = {'notas/Mochila de Brenna.md': 'personajes/Brenna.md'}
+        assert vista(project, '', None, False, 'Ana', bolsas=holders)['notas'] == ['notas/Mochila de Brenna.md']
+        assert vista(project, '', None, False, 'Luis', bolsas=holders)['notas'] == []
+
+
 def test_player_mirror_follows_master():
     """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
@@ -318,5 +344,6 @@ if __name__ == '__main__':
     test_dice_attacks_and_what_to_animate()
     test_simultaneous_turns_resolve_together()
     test_players_see_only_the_branches_they_know()
+    test_bags_say_what_each_one_carries()
     test_player_mirror_follows_master()
     print('ok')

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QTextBrowser, QWidget)
 
 from marco import attach_frame
-from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, linkify, paint_backdrop,
+from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, paint_backdrop,
                   panel, parse_dice, write_atomic)
 from red import PUERTO, Cliente
 
@@ -285,7 +285,9 @@ class Jugador(QMainWindow):
                                           alignment=Qt.AlignmentFlag.AlignCenter), plus)):
                 self.counters.addWidget(widget, row, col)
         try:
-            self.sheet.setMarkdown(linkify((folder / mine).read_text(encoding='utf-8')))
+            text = (folder / mine).read_text(encoding='utf-8')
+            notes = {Path(rel).stem: (folder / rel).read_text(encoding='utf-8') for rel in v['notas'] if (folder / rel).is_file()}
+            self.sheet.setMarkdown(linkify(text + inventory(Path(mine).stem, text, notes, {Path(r).stem for r in v['personajes'] + [mine]})))
         except (OSError, UnicodeDecodeError):
             self.sheet.setMarkdown('Tu ficha no es de texto: pídesela al máster.')
 
