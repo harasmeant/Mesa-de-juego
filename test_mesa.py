@@ -148,6 +148,78 @@ def test_separate_pulls_overlapping_labels_apart():
     assert out['c'] == QPointF(300, 300)
 
 
+
+def test_network_paths_and_lines():
+    from red import lineas, segura
+    assert segura('imagenes/taberna.png') and segura('personajes/Elfa.md')
+    for bad in ('proyecto.json', '../x.png', 'imagenes/../../x', '/etc/passwd', 'imagenes\\..\\x', 'C:/x', None, 'imagenes'):
+        assert not segura(bad), bad
+    buf = bytearray()
+    assert lineas(buf, b'{"a": 1}\n{"b"', 100) == [{'a': 1}]
+    assert lineas(buf, b': 2}\n', 100) == [{'b': 2}]
+    for junk in (b'[1]\n', b'no\n', b'x' * 200):
+        try:
+            lineas(bytearray(), junk, 100)
+            assert False, junk
+        except ValueError:
+            pass
+
+
+def test_player_mirror_follows_master():
+    """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
+    from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from red import Cliente, Servidor, cifra, comprueba, manifiesto, vista
+    app = QCoreApplication.instance() or QCoreApplication([])
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / 'taberna.png'
+        source.write_bytes(b'png' * 1000)
+        old = Path(tmp) / 'jugador' / 'Sesion.mesa' / 'imagenes' / 'vieja.png'  # de una sesión anterior
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b'ya no se ve')
+        project = Project.create(Path(tmp) / 'master' / 'Sesion.mesa')
+        image = project.import_file(source, 'imagenes')
+        project.characters = ['personajes/Elfa.md', 'personajes/Orco.md']
+        project.char_state('personajes/Elfa.md')['mesa'] = True
+        project.players = {'Ana': cifra('secreto')}
+        project.master_key = cifra('dm')
+        project.save()
+        server, seen, notes = Servidor(lambda t: None), [], []
+        assert server.escuchar(0)
+        server.publicar(project.folder, vista(project, image, None, False), project.players)
+
+        def wait(check):
+            loop = QEventLoop()
+            timer = QTimer(interval=10)
+            timer.timeout.connect(lambda: check() and loop.quit())
+            timer.start()
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            return check()
+
+        wrong = Cliente(Path(tmp) / 'mal', lambda *a: seen.append(a), notes.append)
+        wrong.conectar('127.0.0.1', 'Ana', 'otra', server.tcp.serverPort())
+        assert wait(lambda: any('incorrectos' in n for n in notes)) and not seen
+        client = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append)
+        client.conectar('127.0.0.1', 'Ana', 'secreto', server.tcp.serverPort())
+        assert wait(lambda: seen)
+        mirror, v = seen[-1]
+        assert mirror.name == 'Sesion.mesa' and (mirror / image).read_bytes() == source.read_bytes()
+        assert v['personajes'] == ['personajes/Elfa.md'] and server.nombres() == ['Ana']  # el orco no está en la mesa
+        assert Project(mirror).characters == ['personajes/Elfa.md']
+        project.char_state('personajes/Elfa.md')['pg'] = 3  # cambio en vivo
+        server.publicar(project.folder, vista(project, image, 'personajes/Elfa.md', True), project.players)
+        assert wait(lambda: seen[-1][1]['estado']['personajes/Elfa.md']['pg'] == 3)
+        assert seen[-1][1]['turno'] == 'personajes/Elfa.md'
+        assert manifiesto(mirror) == {image: manifiesto(project.folder)[image]} and not old.exists()
+        text = (mirror / 'proyecto.json').read_text(encoding='utf-8')
+        assert 'jugadores' not in text and 'master' not in text and 'Orco' not in text  # nada del máster
+        assert comprueba('dm', Project(project.folder).master_key) and not comprueba('dm', cifra('otra'))
+        server.publicar(project.folder, vista(project, image, None, True), {})  # el máster le quita la cuenta
+        assert wait(lambda: any('Ya no tienes cuenta' in n for n in notes))
+        server.cerrar()
+        app.processEvents()
+
+
 if __name__ == '__main__':
     test_prompt_follows_sliders()
     test_project_roundtrip_and_unique_imports()
@@ -163,4 +235,6 @@ if __name__ == '__main__':
     test_tables_expand_references_and_dice()
     test_mods_load_tables_and_templates()
     test_separate_pulls_overlapping_labels_apart()
+    test_network_paths_and_lines()
+    test_player_mirror_follows_master()
     print('ok')

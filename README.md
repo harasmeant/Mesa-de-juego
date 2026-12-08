@@ -19,6 +19,14 @@ python3 test_mesa.py                    # pruebas
 - F5 proyecta en la pantalla elegida (o, eligiendo «Ventana para compartir», en una ventana normal de 1280×720 que Discord, Meet u OBS capturan por su título, «Mesa de juego · proyector»); ←/→ o AvPág/RePág pasan escena (sirve un mando de presentaciones).
 - Con PrOSperus en marcha usa su paleta, su filigrana y su fondo; si no, los suyos copiados en `recursos/` (`tema.json`, `fondo.jpg`, ramas en `ramas.py` y marco en `marco.py`).
 
+## Jugar en red (app del jugador)
+
+Cada jugador tiene la app y ve en vivo, en su ordenador, la escena y la mesa de personajes del máster (de momento solo mirar).
+
+- **Máster**: Partida → Jugadores… crea una cuenta (usuario y contraseña) para cada jugador; Partida → Abrir a jugadores enseña las direcciones a las que conectarse. Partida → Contraseña de máster protege la partida al abrirla como máster.
+- **Jugador**: `python3 mesa.py --jugador` (o Partida → Unirse a una partida), con la dirección del máster, su usuario y su contraseña. A distancia, instalad todos [Tailscale](https://tailscale.com) y usad la IP del máster que empieza por `100.`; en la misma wifi vale la de casa. Puerto 47470.
+- El jugador guarda un espejo en `Partidas/<partida>.mesa` con solo lo que el máster deja ver; al entrar se pone al día (lo nuevo llega, lo que el máster quitó se borra). Las cuentas y la contraseña de máster nunca salen del ordenador del máster.
+
 ## Mods (tablas y plantillas de la comunidad)
 
 Un mod es una carpeta con `tablas/` y/o `plantillas/`, todo en `.md`: solo datos, nunca código, así que instalar uno compartido no puede hacer daño. Para instalarlo, cópialo en la carpeta de mods (Archivo → Abrir carpeta de mods; en Windows, `Documentos/Mesa de juego/mods`) y pulsa ↻.

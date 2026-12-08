@@ -56,6 +56,7 @@ except ImportError:
 # Ramas y marco de PrOSperus copiados aquí: la mesa luce igual también sin él (p. ej. en Windows).
 from marco import attach_frame
 from ramas import branch
+from red import PUERTO, Servidor, cifra, comprueba, direcciones, vista
 
 # Sin PrOSperus: su paleta y su estilo de ramas, guardados en recursos/tema.json.
 _THEME = json.loads((HERE / 'recursos' / 'tema.json').read_text(encoding='utf-8'))
@@ -298,6 +299,10 @@ class Project:
         self.characters = list(data.get('personajes', []))
         self.state = dict(data.get('estado', {}))
         self.note_pos = dict(data.get('notas_pos', {}))  # {nota: [fx, fy]} en el mapa de notas
+        # Cuentas de los jugadores {usuario: contraseña cifrada} y la del máster (cifrada; '' = sin contraseña).
+        # Al espejo de un jugador nunca llegan: solo ve lo que el máster deja ver.
+        self.players = dict(data.get('jugadores', {}))
+        self.master_key = data.get('master', '')
 
     def char_state(self, rel):
         state = self.state.setdefault(rel, {})
@@ -315,7 +320,7 @@ class Project:
 
     def save(self):
         data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state,
-                'notas_pos': self.note_pos}
+                'notas_pos': self.note_pos, 'jugadores': self.players, 'master': self.master_key}
         write_atomic(self.folder / 'proyecto.json', json.dumps(data, ensure_ascii=False, indent=2))
 
     def free_path(self, sub, name):
@@ -1030,8 +1035,11 @@ def pill(painter, centre, text, colors):
 class Mesa(QMainWindow):
     def __init__(self, theme):
         super().__init__()
-        self.colors, self.traits, wallpaper, _ = theme
+        self.theme, (self.colors, self.traits, wallpaper, _) = theme, theme
         self.backdrop, self.backdrop_cache = QPixmap(str(wallpaper)), None
+        self.server, self.player = None, None
+        self.share_timer = QTimer(self, singleShot=True, interval=200)  # varios cambios seguidos, un solo envío
+        self.share_timer.timeout.connect(self.publish)
         self.default_scene = new_scene(wallpaper)  # la que se ve sin proyecto o sin escenas
         self.project, self.scenes, self.keys, self.loading = None, {}, count(), False
         self.setWindowTitle('Mesa de juego')
@@ -1500,6 +1508,7 @@ class Mesa(QMainWindow):
         self.initiative.setToolTip('Muestra un escudo en cada tarjeta para apuntar la iniciativa')
         self.initiative.toggled.connect(self.board.set_initiative)
         self.initiative.toggled.connect(lambda _: self.update_combat_controls())
+        self.initiative.toggled.connect(lambda _: self.share())
         self.turn_label = QLabel(wordWrap=True)  # en su propia línea: el orden de la ronda puede ser largo
         self.attack_tool = QPushButton('⚔ Atacar', checkable=True)
         self.attack_tool.setToolTip('Arrastra desde cualquier punto hasta la tarjeta del objetivo')
@@ -1576,6 +1585,104 @@ class Mesa(QMainWindow):
         view.addSeparator()
         for dock in (self.scenes_dock, self.music_dock, self.chars_dock):
             view.addAction(dock.toggleViewAction())
+        game = bar.addMenu('&Partida')
+        self.serve_action = action(game, 'Abrir a jugadores…', self.set_serving, checkable=True)
+        action(game, 'Jugadores…', self.edit_players)
+        action(game, 'Contraseña de máster…', self.set_master_password)
+        game.addSeparator()
+        action(game, 'Unirse a una partida (jugador)…', self.join)
+
+    # ---------- jugadores en red ----------
+
+    def set_serving(self, on):
+        if not on:
+            if self.server:
+                self.server.cerrar()
+            self.server = None
+            self.statusBar().showMessage('Partida cerrada a los jugadores.')
+            return
+        if self.project and not self.project.players:
+            self.edit_players()
+        server = Servidor(self.players_changed) if self.project and self.project.players else None
+        if not server or not server.escuchar():
+            self.serve_action.blockSignals(True)
+            self.serve_action.setChecked(False)
+            self.serve_action.blockSignals(False)
+            if server:
+                QMessageBox.warning(self, 'Abrir a jugadores', f'No se pudo abrir el puerto {PUERTO}: '
+                                    f'{server.tcp.errorString()}')
+            return
+        self.server = server
+        self.publish()
+        QMessageBox.information(self, 'Abrir a jugadores', 'Los jugadores entran con Partida → Unirse a una partida, '
+                                'escribiendo una de estas direcciones, su usuario y su contraseña:\n\n' + '\n'.join(direcciones())
+                                + '\n\nA distancia, la de Tailscale (empieza por 100.).')
+
+    def players_changed(self, text):
+        names = self.server.nombres() if self.server else []
+        self.statusBar().showMessage(f"{text} · Jugadores: {', '.join(names) or 'ninguno'}")
+
+    def share(self):
+        if self.server:
+            self.share_timer.start()
+
+    def publish(self):
+        if self.server and self.project:
+            scene = self.scene()
+            self.server.publicar(self.project.folder, vista(
+                self.project, '' if scene is self.default_scene else scene['image'],
+                self.combat.current() if self.combat else None, self.initiative.isChecked()), self.project.players)
+
+    def ask_password(self, title, text):
+        password, ok = QInputDialog.getText(self, title, text, QLineEdit.EchoMode.Password)
+        return password if ok else None
+
+    def edit_players(self):
+        """Cuentas de los jugadores de esta partida: usuario y contraseña. Quitar una echa a ese jugador."""
+        if not self.project:
+            return
+        while True:
+            names = sorted(self.project.players)
+            new, remove = '➕ Nuevo jugador…', '✖ Quitar «{}»'
+            choice, ok = QInputDialog.getItem(self, 'Jugadores', 'Cuentas de esta partida (usuario y contraseña):',
+                                              [new] + [remove.format(n) for n in names], 0, False)
+            if not ok:
+                return
+            if choice == new:
+                name, ok = QInputDialog.getText(self, 'Nuevo jugador', 'Usuario:')
+                name = ' '.join(name.split())[:40]
+                password = self.ask_password('Nuevo jugador', f'Contraseña de {name}:') if ok and name else None
+                if password:
+                    self.project.players[name] = cifra(password)
+            else:
+                self.project.players.pop(choice[len('✖ Quitar «'):-1], None)
+            self.save()
+
+    def set_master_password(self):
+        if not self.project:
+            return
+        password = self.ask_password('Contraseña de máster', 'Contraseña para abrir esta partida como máster '
+                                     '(vacía = sin contraseña):')
+        if password is not None:
+            self.project.master_key = cifra(password) if password else ''
+            self.save()
+            self.statusBar().showMessage('Contraseña de máster ' + ('puesta.' if password else 'quitada.'))
+
+    def unlock(self, project):
+        """Abrir como máster pide su contraseña, si la partida tiene."""
+        while project.master_key:
+            password = self.ask_password('Contraseña de máster', f'Contraseña de máster de «{project.folder.stem}»:')
+            if password is None:
+                return False
+            if comprueba(password, project.master_key):
+                return True
+        return True
+
+    def join(self):
+        from jugador import Jugador  # aquí: jugador importa de mesa
+        self.player = self.player or Jugador(self.theme)
+        self.player.show()
+        self.player.conectar()
 
     # ---------- fondo con el estilo de PrOSperus ----------
 
@@ -1650,6 +1757,7 @@ class Mesa(QMainWindow):
         path = self.image_path(scene)
         self.preview.show_image(path)
         self.projector.show_image(path)
+        self.share()
         n = self.slides.count()
         self.counter.setText(f'Escena {self.slides.currentRow() + 1} de {n}' if n else 'Sin escenas: fondo por defecto')
 
@@ -1788,6 +1896,7 @@ class Mesa(QMainWindow):
         self.board.set_current(current)
         order = ' → '.join(f'<b>{self.name(r)}</b>' if r == current else self.name(r) for r in self.combat.order())
         self.turn_label.setText(f'Ronda {self.combat.round}: {order}')
+        self.share()
 
     def next_turn(self):
         self.attack_tool.setChecked(False)
@@ -1840,6 +1949,7 @@ class Mesa(QMainWindow):
         self.board.notes.clear()
         self.board.set_current(None)
         self.update_combat_controls()
+        self.share()
 
     def mark_character(self, item):
         state = self.project.char_state(item.data(Qt.ItemDataRole.UserRole))
@@ -2005,6 +2115,8 @@ class Mesa(QMainWindow):
             QMessageBox.warning(self, 'Abrir proyecto', f'Esa carpeta no es un proyecto de la mesa.\n{error}')
 
     def load(self, project):
+        if not self.unlock(project):
+            return
         if self.combat:
             self.end_combat()  # el registro se cierra en la sesión donde empezó
         self.project = None  # que vaciar las listas no guarde un proyecto vacío
@@ -2044,6 +2156,7 @@ class Mesa(QMainWindow):
             self.project.save()
         except OSError as error:
             self.statusBar().showMessage(f'No se pudo guardar: {error}')
+        self.share()
 
     def import_into(self, title, file_filter, sub):
         if not self.project and not self.new_project():
@@ -2074,6 +2187,10 @@ class Mesa(QMainWindow):
 
     def closeEvent(self, event):
         self.projector.close()
+        if self.player:
+            self.player.close()
+        if self.server:
+            self.server.cerrar()
         super().closeEvent(event)
 
 
@@ -2102,6 +2219,12 @@ def main():
     app.setApplicationName('Mesa de juego')
     theme = load_theme()
     apply_palette(app, theme[0])
+    if '--jugador' in sys.argv:  # solo la app del jugador (acceso directo para los jugadores)
+        from jugador import Jugador
+        window = Jugador(theme)
+        window.show()
+        window.conectar()
+        sys.exit(app.exec())
     window = Mesa(theme)
     window.show()
     folder = sys.argv[1] if len(sys.argv) > 1 else QSettings('mesa-de-juego', 'mesa').value('ultimo') or first_run()
