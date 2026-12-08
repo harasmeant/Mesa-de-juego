@@ -1,0 +1,33 @@
+# Versión para Windows: la construye GitHub en una máquina Windows (desde Linux no se puede).
+# A mano: pestaña Actions → «Windows» → Run workflow; el resultado sale como artefacto descargable.
+# Con una etiqueta v* (git tag v0.1 && git push --tags) además se publica como release.
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install PySide6==6.8.2.1 pyinstaller
+      - run: python test_mesa.py
+      - run: pyinstaller --noconfirm --windowed --name "Mesa de juego" --add-data "recursos:recursos" --add-data "ejemplos:ejemplos" mesa.py
+      - run: Compress-Archive -Path "dist/Mesa de juego" -DestinationPath Mesa-de-juego-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mesa-de-juego-windows
+          path: Mesa-de-juego-windows.zip
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release create "${{ github.ref_name }}" Mesa-de-juego-windows.zip --title "Mesa de juego ${{ github.ref_name }}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -25,9 +25,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDock
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-HERE = Path(__file__).resolve().parent
-PROJECTS = HERE / 'proyectos'
-DEFAULT_WALLPAPER = HERE / 'recursos' / 'fondo.png'
+# Empaquetado (PyInstaller) los recursos van en _MEIPASS y las sesiones en Documentos; si no, junto al programa.
+FROZEN = getattr(sys, 'frozen', False)
+HERE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+PROJECTS = (Path.home() / 'Documents' / 'Mesa de juego') if FROZEN else HERE / 'proyectos'
+EXAMPLE = HERE / 'ejemplos' / 'La Marea Hueca.mesa'
+DEFAULT_WALLPAPER = HERE / 'recursos' / 'fondo.jpg'  # el fondo de PrOSperus (wallpaper.jpg)
 IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
@@ -40,13 +43,16 @@ for _path in ('/usr/lib/prosperus', str(Path.home() / 'Proyectos/PrOSperus-deskt
         sys.path.append(_path)
 try:
     from prosperus.theme_state import current_palette, current_traits, state_dir
-    from prosperus.window_frame import attach_frame
-    from prosperus.branches import branch  # las ramas del mapa de PrOSperus enlazan los personajes
 except ImportError:
-    attach_frame = branch = None
+    pass
+# Ramas y marco de PrOSperus copiados aquí: la mesa luce igual también sin él (p. ej. en Windows).
+from marco import attach_frame
+from ramas import branch
 
-FALLBACK = SimpleNamespace(base='#171411', panel='#231e1b', card='#2c2724', hover='#3c3530', border='#524942',
-                           accent='#c5b8af', text='#e6e4e2', muted='#a79f99', shade='#0f0d0b')
+# Sin PrOSperus: su paleta y su estilo de ramas, guardados en recursos/tema.json.
+_THEME = json.loads((HERE / 'recursos' / 'tema.json').read_text(encoding='utf-8'))
+FALLBACK_TRAITS = _THEME.pop('traits')
+FALLBACK = SimpleNamespace(**_THEME)
 
 # Música. Las etiquetas van en castellano; el prompt, en inglés, que es lo que mejor entienden los modelos.
 STYLES = {'Folk medieval': 'medieval folk', 'Celta': 'celtic folk', 'Taberna': 'lively tavern music',
@@ -251,15 +257,15 @@ def write_atomic(path, text):
 
 
 def load_theme():
-    """Con PrOSperus en marcha: su paleta, su filigrana y el fondo del proyecto que tiene abierto.
-    Si no: paleta fija, sin filigrana, y el fondo de DND."""
+    """Con PrOSperus en marcha: su paleta, sus ramas y el fondo del proyecto que tiene abierto.
+    Si no: los de recursos/ (tema.json y fondo.jpg), copiados de PrOSperus."""
     try:
         directory = state_dir()
         data = json.loads((directory / 'theme.json').read_text(encoding='utf-8'))
         if not isinstance(data, dict):
             raise ValueError
     except (NameError, OSError, TypeError, ValueError):
-        return FALLBACK, None, DEFAULT_WALLPAPER, False
+        return FALLBACK, FALLBACK_TRAITS, DEFAULT_WALLPAPER, False
     wallpaper = Path(data.get('wallpaper') or '')
     return (current_palette(directory), current_traits(directory),
             wallpaper if wallpaper.is_file() else DEFAULT_WALLPAPER, True)
@@ -686,13 +692,7 @@ class Board(QWidget):
             pair = frozenset((src, dst))
             if pair not in drawn:  # una rama por pareja, aunque las dos fichas se enlacen
                 drawn.add(pair)
-                if branch:
-                    branch(painter, a, b, 3.2, 1.4, color, k, 2, .22, self.traits, QRectF(self.rect()))
-                else:
-                    path = QPainterPath(a)
-                    bend = QPointF(-(b - a).y(), (b - a).x()) * .15
-                    path.cubicTo(a + (b - a) * .3 + bend, a + (b - a) * .7 + bend, b)
-                    painter.strokePath(path, QPen(color, 2.4))
+                branch(painter, a, b, 3.2, 1.4, color, k, 2, .22, self.traits, QRectF(self.rect()))
             # En el tramo que no tapa ninguna tarjeta, cerca del origen: así se leen las dos direcciones.
             boxes = [card.geometry().adjusted(-10, -10, 10, 10) for card in self.cards.values()]
             free = [t / 40 for t in range(41) if not any(box.contains((a + (b - a) * (t / 40)).toPoint()) for box in boxes)]
@@ -712,7 +712,7 @@ class Board(QWidget):
 class Mesa(QMainWindow):
     def __init__(self, theme):
         super().__init__()
-        self.colors, self.traits, wallpaper, prosperus = theme
+        self.colors, self.traits, wallpaper, _ = theme
         self.backdrop, self.backdrop_cache = QPixmap(str(wallpaper)), None
         self.default_scene = new_scene(wallpaper)  # la que se ve sin proyecto o sin escenas
         self.project, self.scenes, self.keys, self.loading = None, {}, count(), False
@@ -731,9 +731,8 @@ class Mesa(QMainWindow):
         self.roster_dock = self.build_roster()
         self.log_dock = self.build_log()
         self.build_menus()
-        if prosperus and attach_frame:
-            attach_frame(self, lambda: self.colors, lambda: self.traits)
-            self.setContentsMargins(24, 22, 24, 24)  # menú y paneles por dentro de la filigrana de las esquinas
+        attach_frame(self, lambda: self.colors, lambda: self.traits)
+        self.setContentsMargins(24, 22, 24, 24)  # menú y paneles por dentro de la filigrana de las esquinas
         self.show_scene()
 
     # ---------- construcción ----------
@@ -894,6 +893,7 @@ class Mesa(QMainWindow):
         for key in ('defend', 'describe', 'next', 'end'):
             row.addWidget(self.combat_buttons[key])
         row.addWidget(self.turn_label, 1)
+        row.addStretch()  # sin combate el rótulo está oculto: que los botones no se estiren
         lay.addLayout(row)
         lay.addWidget(self.board)
         self.update_combat_controls()
@@ -989,6 +989,7 @@ class Mesa(QMainWindow):
         screen = QGuiApplication.screens()[max(self.screens.currentIndex(), 0)]
         self.projector.setScreen(screen)
         if not os.environ.get('SWAYSOCK'):
+            self.projector.setGeometry(screen.geometry())  # Windows/X11: a pantalla completa en esa salida
             self.projector.showFullScreen()
             return
         # Con Wayland la ventana no elige pantalla: se lo pide a Sway (como el salvapantallas de PrOSperus).
@@ -1419,6 +1420,17 @@ def sway(command):
         return False
 
 
+def first_run():
+    """Primera vez: copia la campaña de ejemplo a las sesiones del usuario y la abre, para probar sin preparar nada."""
+    target = PROJECTS / EXAMPLE.name
+    try:
+        if not target.exists():
+            shutil.copytree(EXAMPLE, target)
+        return str(target)
+    except OSError:
+        return None
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName('Mesa de juego')
@@ -1426,7 +1438,7 @@ def main():
     apply_palette(app, theme[0])
     window = Mesa(theme)
     window.show()
-    folder = sys.argv[1] if len(sys.argv) > 1 else QSettings('mesa-de-juego', 'mesa').value('ultimo')
+    folder = sys.argv[1] if len(sys.argv) > 1 else QSettings('mesa-de-juego', 'mesa').value('ultimo') or first_run()
     if folder:
         try:
             window.load(Project(folder))

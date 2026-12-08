@@ -1,0 +1,17 @@
+{
+  "base": "#171411",
+  "panel": "#231f1b",
+  "card": "#2c2824",
+  "hover": "#3c3630",
+  "border": "#524942",
+  "accent": "#c5b9af",
+  "text": "#e6e4e2",
+  "muted": "#a7a099",
+  "shade": "#0f0d0b",
+  "traits": {
+    "straight": 0.0,
+    "detail": 0.3821102419256223,
+    "magic": 1.0,
+    "seed": 4731533.0
+  }
+}
