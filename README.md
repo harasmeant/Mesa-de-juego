@@ -23,6 +23,8 @@ python3 test_mesa.py                    # pruebas
 
 Cada jugador tiene la app y ve en vivo, en su ordenador, la escena y la mesa de personajes del máster (de momento solo mirar).
 
+![Cómo se juega en red: el máster filtra la partida y cada jugador recibe por Tailscale solo lo que se le enseña](docs/diagrama-red.png)
+
 - **Máster**: Partida → Jugadores… crea una cuenta (usuario y contraseña) para cada jugador; Partida → Abrir a jugadores enseña las direcciones a las que conectarse. Partida → Contraseña de máster protege la partida al abrirla como máster.
 - **Jugador**: `python3 mesa.py --jugador` (o Partida → Unirse a una partida), con la dirección del máster, su usuario y su contraseña. A distancia, con [Tailscale](https://tailscale.com): paso a paso en la [guía de Tailscale](GUIA-TAILSCALE.md), también en Ayuda → Cómo jugar a distancia. Se usa la IP del máster que empieza por `100.`; en la misma wifi vale la de casa. Puerto 47470.
 - **Qué ve cada jugador**: la escena y la mesa de personajes; en la ficha de un personaje, el botón **Jugadores** dice quién lo lleva (ese jugador ve siempre su ficha) y quién más ve la ficha entera; en las notas, **Mostrar** dice a quién se enseña cada una («Todos» o jugadores sueltos).
