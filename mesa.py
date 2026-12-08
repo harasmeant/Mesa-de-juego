@@ -40,6 +40,10 @@ IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
 PROJECTOR_TITLE = 'Mesa de juego · proyector'
+# Enlace de donaciones (Ko-fi, GitHub Sponsors…). Vacío: no sale el botón «Apoyar el proyecto».
+DONATE = ''
+REPO = 'https://github.com/harasmeant/Mesa-de-juego'
+TAILSCALE_GUIDE = REPO + '/blob/main/GUIA-TAILSCALE.md'
 ABOUT = ('<b>Mesa de juego</b><br>© 2026 harasmeant · '
          '<a href="https://github.com/harasmeant/Mesa-de-juego">github.com/harasmeant/Mesa-de-juego</a><br><br>'
          'Código abierto con licencia Apache 2.0: puedes usarla, cambiarla y repartirla, pero tienes que mencionar '
@@ -1922,10 +1926,14 @@ class Mesa(QMainWindow):
         game.addSeparator()
         action(game, 'Unirse a una partida (jugador)…', self.join)
         about = bar.addMenu('A&yuda')
+        action(about, 'Cómo jugar a distancia (Tailscale)', lambda: QDesktopServices.openUrl(QUrl(TAILSCALE_GUIDE)))
+        if DONATE:
+            action(about, '♥ Apoyar el proyecto', lambda: QDesktopServices.openUrl(QUrl(DONATE)))
         action(about, 'Acerca de Mesa de juego', self.about)
 
     def about(self):
-        QMessageBox.about(self, 'Acerca de Mesa de juego', ABOUT)
+        QMessageBox.about(self, 'Acerca de Mesa de juego', ABOUT + (
+            f'<br><br>Si te gusta, puedes <a href="{DONATE}">apoyar el proyecto</a>. ♥' if DONATE else ''))
 
     # ---------- jugadores en red ----------
 
@@ -1951,7 +1959,8 @@ class Mesa(QMainWindow):
         self.publish()
         QMessageBox.information(self, 'Abrir a jugadores', 'Los jugadores entran con Partida → Unirse a una partida, '
                                 'escribiendo una de estas direcciones, su usuario y su contraseña:\n\n' + '\n'.join(direcciones())
-                                + '\n\nA distancia, la de Tailscale (empieza por 100.).')
+                                + '\n\nA distancia, la de Tailscale (empieza por 100.). '
+                                'Paso a paso: Ayuda → Cómo jugar a distancia.')
 
     def players_changed(self, text):
         names = self.server.nombres() if self.server else []
