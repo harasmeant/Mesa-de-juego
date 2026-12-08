@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zlib
 from datetime import datetime
 from itertools import count
 from pathlib import Path
@@ -56,7 +57,7 @@ except ImportError:
     pass
 # Ramas y marco de PrOSperus copiados aquí: la mesa luce igual también sin él (p. ej. en Windows).
 from marco import attach_frame
-from ramas import branch
+from ramas import _heading, branch, feather_paths
 from red import PUERTO, Servidor, cifra, comprueba, direcciones, vista
 
 # Sin PrOSperus: su paleta y su estilo de ramas, guardados en recursos/tema.json.
@@ -753,8 +754,9 @@ class Overlay(QWidget):
                   for a, t in b.arrows if a in b.cards and t in b.cards]
         if self.drag and b.current in b.cards:
             arrows.append((self.centre(b.current), QPointF(self.drag)))
-        for start, end in arrows:
-            arrow(painter, start, end)
+        for (start, end), seed in zip(arrows, [zlib.crc32(f'{a}>{t}'.encode()) % 997 for a, t in b.arrows
+                                                if a in b.cards and t in b.cards] + [7]):
+            arrow(painter, start, end, b.traits, seed)
         for rel in b.defending & b.cards.keys():
             box = QRectF(QPointF(b.cards[rel].geometry().topRight() + QPoint(-22, -16)), QSize(36, 42))
             path = shield_path(box)
@@ -904,21 +906,46 @@ class Effects(QWidget):
         painter.setOpacity(1)
 
 
-def arrow(painter, start, end):
-    """Flecha de ataque: hasta el borde de la punta, con cabeza triangular."""
-    line = end - start
-    length = (line.x() ** 2 + line.y() ** 2) ** .5
-    if length < 1:
-        return
-    unit = line / length
-    side = QPointF(-unit.y(), unit.x())
-    painter.setPen(QPen(ATTACK, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    painter.drawLine(start, end - unit * 14)
-    head = QPainterPath(end)
-    head.lineTo(end - unit * 20 + side * 10)
-    head.lineTo(end - unit * 20 - side * 10)
+def arrowhead(tip, angle, size):
+    """Punta de flecha de fantasía: hoja ancha con hombros curvos y dos lengüetas que se abren hacia atrás."""
+    d = QPointF(math.cos(angle), math.sin(angle))
+    n = QPointF(-d.y(), d.x())
+    head = QPainterPath(tip)
+    # Un solo contorno: punta → hombro → lengüeta → muesca del asta → lengüeta → hombro → punta.
+    head.cubicTo(tip - d * size * .3 + n * size * .34, tip - d * size * .62 + n * size * .58, tip - d * size + n * size * .52)
+    head.quadTo(tip - d * size * .72 + n * size * .16, tip - d * size * .84)
+    head.quadTo(tip - d * size * .72 - n * size * .16, tip - d * size - n * size * .52)
+    head.cubicTo(tip - d * size * .62 - n * size * .58, tip - d * size * .3 - n * size * .34, tip)
     head.closeSubpath()
+    return head
+
+
+def arrow(painter, start, end, traits=None, seed=0):
+    """Flecha de ataque: el asta es una rama de PrOSperus en rojo (el mismo generador que las relaciones),
+    rematada con una punta de fantasía y con plumas en la cola. seed fija la forma: igual en todas las mesas."""
+    line = end - start
+    length = math.hypot(line.x(), line.y())
+    if length < 30:
+        return
+    size = max(22.0, min(34.0, length * .14))
+    unit = line / length
+    painter.setPen(Qt.PenStyle.NoPen)
+    shadow = QColor(0, 0, 0, 110)
+    points = branch(painter, start, end - unit * size * .7, 5.5, 2.6, ATTACK, seed, 2, .14, traits)
+    angle = _heading(points, len(points) - 1)
+    tip = points[-1] + QPointF(math.cos(angle), math.sin(angle)) * size * .7
+    head = arrowhead(tip, angle, size)
+    painter.fillPath(head.translated(2, 3), shadow)
     painter.fillPath(head, ATTACK)
+    painter.setPen(QPen(QColor(255, 255, 255, 90), 1.2))  # filo: un brillo fino a lo largo de la hoja
+    painter.drawLine(tip - QPointF(math.cos(angle), math.sin(angle)) * size * .75, tip)
+    painter.setPen(Qt.PenStyle.NoPen)
+    back = _heading(points, 1) + math.pi  # la cola mira hacia atrás, por donde sale la flecha
+    soft = QColor(ATTACK)
+    soft.setAlpha(200)
+    for turn in (1, -1):
+        vane, _ = feather_paths(points[0], back + turn * .32, size * 1.1, turn)
+        painter.fillPath(vane, soft)
 
 
 class Board(QWidget):

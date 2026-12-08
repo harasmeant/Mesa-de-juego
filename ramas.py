@@ -448,6 +448,7 @@ def branch(painter, start, end, start_width, end_width, color, seed=0, sprigs=3,
         painter.drawPath(tapered(spiral_points(points[i], _heading(points, i) + .4, size * .7, turn), max(1.0, end_width * .6), .4))
     else:
         painter.drawPath(tapered(square_spiral_points(points[i], _heading(points, i) + .4, size * .8, turn), max(.9, end_width * .4), .8))
+    return points  # la curva dibujada: quien la llama puede rematarla (p. ej. la punta de una flecha)
 
 
 vine = branch
