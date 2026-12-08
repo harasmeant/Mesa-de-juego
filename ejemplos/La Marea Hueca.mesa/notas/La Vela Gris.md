@@ -4,3 +4,8 @@ La vela que [[Corvin Hale]] robó a [[Ysmerath]] al romper su pacto. Mientras ar
 
 - Si se apaga, Ysmerath recupera a Corvin… y quizá deje libre a [[Isolde Marren]].
 - Aldric Lanzagris está preso junto a ella.
+
+## Enlaces
+- [[Corvin Hale|la robó]]
+- [[Ysmerath|su dueño]]
+- [[Muelle de Salmuera|el faro apagado]]

@@ -2,7 +2,7 @@
 import tempfile
 from pathlib import Path
 
-from mesa import (DEFAULT_PARAMS, separate, TEMPLATES, Combat, Project, apply_hp, armor, expand, linkify, load_mods, roll,
+from mesa import (DEFAULT_PARAMS, excerpt, separate, wikilink_labels, TEMPLATES, Combat, Project, apply_hp, armor, expand, linkify, load_mods, roll,
                   table_entries, wikilinks, build_prompt, new_scene, relations, summary, turn_order)
 
 
@@ -111,6 +111,8 @@ def test_wikilinks_like_prosperus():
     text = 'Ver [[Muelle de Salmuera]] y [[Corvin Hale|el obispo]]; otra vez [[Muelle de Salmuera#Llegada]].'
     assert wikilinks(text) == ['Muelle de Salmuera', 'Corvin Hale']
     assert '[el obispo](nota:Corvin%20Hale)' in linkify(text)
+    assert wikilink_labels('[[A]] y [[B|lo persigue]] y [[B]]') == [('A', ''), ('B', 'lo persigue')]
+    assert excerpt('# Muelle\n\nPuerto **pobre**, ver [[Faro|el faro]].') == 'Puerto pobre, ver el faro.'
 
 
 def test_tables_expand_references_and_dice():
@@ -140,7 +142,7 @@ def test_separate_pulls_overlapping_labels_apart():
     from PySide6.QtCore import QPointF, QRectF, QSize
     spots = {'a': QPointF(100, 100), 'b': QPointF(110, 102), 'c': QPointF(300, 300)}
     sizes = {k: QSize(80, 24) for k in spots}
-    out = separate(spots, sizes, 'a', QRectF(0, 0, 400, 400))
+    out = separate(spots, sizes, {'a'}, QRectF(0, 0, 400, 400))
     assert out['a'] == QPointF(100, 100)  # la fija no se mueve
     assert abs(out['b'].x() - 100) >= 80 or abs(out['b'].y() - 100) >= 24  # ya no se pisan
     assert out['c'] == QPointF(300, 300)

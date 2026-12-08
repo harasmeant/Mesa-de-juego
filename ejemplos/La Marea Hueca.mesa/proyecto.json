@@ -1,6 +1,25 @@
 {
   "version": 1,
-  "escenas": [],
+  "escenas": [
+    {
+      "image": "imagenes/Captura 2026-11-06 08.17.21.png",
+      "style": "Folk medieval",
+      "intent": "",
+      "params": {
+        "percussion": 30,
+        "winds": 30,
+        "strings": 30,
+        "brass": 30,
+        "choir": 30,
+        "ambience": 30,
+        "intensity": 50,
+        "softness": 50,
+        "tempo": 50,
+        "darkness": 50,
+        "tension": 50
+      }
+    }
+  ],
   "personajes": [
     "personajes/Brenna Lanzagris.md",
     "personajes/Tobin Lanzagris.md",
@@ -18,7 +37,8 @@
       "pos": [
         20,
         20
-      ]
+      ],
+      "ini": "5"
     },
     "personajes/Tobin Lanzagris.md": {
       "mesa": true,
@@ -31,20 +51,22 @@
       "pos": [
         20,
         390
-      ]
+      ],
+      "ini": "19"
     },
     "personajes/Isolde Marren.md": {
       "mesa": true,
-      "pg": 24,
-      "pg_max": 24,
-      "temp": 10,
+      "pg": 15,
+      "pg_max": 17,
+      "temp": 0,
       "estados": [
         "Inspiración"
       ],
       "pos": [
-        425,
-        200
-      ]
+        446,
+        134
+      ],
+      "ini": "13"
     },
     "personajes/Ysmerath.md": {
       "mesa": true,
@@ -55,7 +77,8 @@
       "pos": [
         830,
         20
-      ]
+      ],
+      "ini": "2"
     },
     "personajes/Corvin Hale.md": {
       "mesa": true,
@@ -68,7 +91,8 @@
       "pos": [
         830,
         390
-      ]
+      ],
+      "ini": "17"
     }
   }
 }

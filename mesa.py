@@ -204,6 +204,26 @@ def wikilinks(text):
     return list(dict.fromkeys(m.group(1).strip() for m in WIKILINK.finditer(text)))
 
 
+def wikilink_labels(text):
+    """[(nota, texto de la rama)]: con [[Corvin Hale|lo persigue]] la rama dice «lo persigue»."""
+    found = {}
+    for m in WIKILINK.finditer(text):
+        target = m.group(1).strip()
+        if not found.get(target):
+            found[target] = (m.group(2) or '').strip()
+    return list(found.items())
+
+
+def excerpt(text, size=90):
+    """Primera línea de contenido de una nota, sin Markdown ni corchetes, para el mapa grande."""
+    for line in text.splitlines():
+        line = WIKILINK.sub(lambda m: (m.group(2) or m.group(1)).strip(), line).strip(' -*#>')
+        line = line.replace('**', '').replace('*', '')
+        if line and not text.lstrip().startswith(f'# {line}'):
+            return line if len(line) <= size else line[:size - 1] + '…'
+    return ''
+
+
 def linkify(text):
     """[[Nota|texto]] → enlace pulsable para el visor de Markdown (esquema nota:)."""
     return WIKILINK.sub(lambda m: f'[{(m.group(2) or m.group(1)).strip()}](nota:{QUrl.toPercentEncoding(m.group(1).strip()).data().decode()})',
@@ -276,6 +296,7 @@ class Project:
         self.scenes = [normalize(s) for s in data.get('escenas', [])]
         self.characters = list(data.get('personajes', []))
         self.state = dict(data.get('estado', {}))
+        self.note_pos = dict(data.get('notas_pos', {}))  # {nota: [fx, fy]} en el mapa de notas
 
     def char_state(self, rel):
         state = self.state.setdefault(rel, {})
@@ -292,7 +313,8 @@ class Project:
         return cls(folder)
 
     def save(self):
-        data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state}
+        data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state,
+                'notas_pos': self.note_pos}
         write_atomic(self.folder / 'proyecto.json', json.dumps(data, ensure_ascii=False, indent=2))
 
     def free_path(self, sub, name):
@@ -790,13 +812,7 @@ class Board(QWidget):
                 self.draw_label(painter, a + (b - a) * free[len(free) // 4], label if len(label) <= 30 else label[:29] + '…')
 
     def draw_label(self, painter, centre, text):
-        box = painter.fontMetrics().boundingRect(text).adjusted(-7, -3, 7, 3)
-        box.moveCenter(centre.toPoint())
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self.colors.panel))
-        painter.drawRoundedRect(box, 6, 6)
-        painter.setPen(QColor(self.colors.accent))
-        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+        pill(painter, centre, text, self.colors)
 
 
 def paint_backdrop(window):
@@ -853,7 +869,7 @@ class MiniCard(QWidget):
 
 
 def separate(spots, sizes, fixed, bounds, rounds=60):
-    """Aparta las etiquetas que se pisan, por el eje en que menos se solapan; fixed no se mueve
+    """Aparta las etiquetas que se pisan, por el eje en que menos se solapan; las de fixed no se mueven
     y nadie sale de bounds. Devuelve los centros nuevos."""
     spots = dict(spots)
     for _ in range(rounds):
@@ -868,10 +884,12 @@ def separate(spots, sizes, fixed, bounds, rounds=60):
                     continue
                 push = QPointF(math.copysign(ox / 2 + 1, d.x() or 1), 0) if ox < oy else \
                     QPointF(0, math.copysign(oy / 2 + 1, d.y() or 1))
-                share = 2 if fixed in (a, b) else 1  # si uno está fijo, el otro se mueve el doble
-                if a != fixed:
+                if a in fixed and b in fixed:
+                    continue  # las dos colocadas a mano: se respeta
+                share = 2 if a in fixed or b in fixed else 1  # si una está fija, la otra se mueve el doble
+                if a not in fixed:
                     spots[a] -= push * share
-                if b != fixed:
+                if b not in fixed:
                     spots[b] += push * share
                 moved = True
         for name, p in spots.items():
@@ -884,61 +902,128 @@ def separate(spots, sizes, fixed, bounds, rounds=60):
 
 
 class NoteMap(QWidget):
-    """Mapa de notas a lo PrOSperus: cada nota (y cada personaje al que enlazan) es una etiqueta,
-    y sus [[enlaces]] se dibujan con las ramas. Un clic abre la nota."""
+    """Mapa de notas a lo PrOSperus: cada nota (y cada personaje al que enlazan) es una etiqueta, y sus
+    [[enlaces]] se dibujan con las ramas, con su texto si lo llevan ([[Nota|texto]]). Las etiquetas se
+    arrastran y recuerdan su sitio (en fracción del tamaño: el mapa pequeño y el grande comparten posiciones).
+    Un clic sin arrastrar abre la nota. Con detail, cada nota enseña además un trozo de su texto."""
 
-    def __init__(self, colors, traits, on_open):
+    def __init__(self, colors, traits, on_open, on_move, detail=False):
         super().__init__()
-        self.colors, self.traits, self.on_open = colors, traits, on_open
-        self.nodes, self.edges, self.people, self.current, self.boxes = [], [], set(), None, {}
+        self.colors, self.traits, self.on_open, self.on_move, self.detail = colors, traits, on_open, on_move, detail
+        self.nodes, self.edges, self.people, self.current, self.saved, self.texts = [], [], set(), None, {}, {}
+        self.boxes, self.drag = {}, None
 
-    def set_graph(self, nodes, edges, people, current):
+    def set_graph(self, nodes, edges, people, current, saved, texts):
+        """edges: [(origen, destino, texto)]; saved: {nombre: [fx, fy]}; texts: {nombre: extracto}."""
         self.nodes, self.edges, self.people, self.current = nodes, edges, people, current
+        self.saved, self.texts = saved, texts
         self.update()
 
+    def node_size(self, name):
+        metrics = self.fontMetrics()
+        if self.detail and self.texts.get(name):
+            body = metrics.boundingRect(QRect(0, 0, 200, 400), Qt.TextFlag.TextWordWrap, self.texts[name])
+            return QSize(224, body.height() + metrics.height() + 22)
+        return metrics.boundingRect(name).size() + QSize(30, 18)
+
     def positions(self):
-        """La nota abierta en el centro; las demás en una elipse alrededor."""
-        c = QPointF(self.width() / 2, self.height() / 2)
-        rest = [n for n in self.nodes if n != self.current]
-        rx, ry = self.width() / 2 - 90, self.height() / 2 - 26
-        spots = {self.current: c} if self.current in self.nodes else {}
+        """Las colocadas a mano, donde se dejaron; la nota abierta (si no se movió), en el centro;
+        el resto en una elipse alrededor. Luego se apartan las que se pisan."""
+        w, h = self.width(), self.height()
+        c = QPointF(w / 2, h / 2)
+        spots = {n: QPointF(self.saved[n][0] * w, self.saved[n][1] * h) for n in self.nodes if n in self.saved}
+        fixed = set(spots)
+        if self.current in self.nodes and self.current not in spots:
+            spots[self.current] = c
+            fixed.add(self.current)
+        rest = [n for n in self.nodes if n not in spots]
+        rx, ry = w / 2 - 110, h / 2 - 40
         step = 2 * math.pi / max(len(rest), 1)
         offset = step / 4 if len(rest) % 4 == 2 else step / 2  # ninguna a la altura del centro: lo taparía
         for k, name in enumerate(rest):
             angle = -math.pi / 2 + offset + step * k
             spots[name] = c + QPointF(math.cos(angle) * rx, math.sin(angle) * ry)
-        sizes = {name: self.fontMetrics().boundingRect(name).size() + QSize(30, 18) for name in spots}
-        return separate(spots, sizes, self.current, QRectF(self.rect()))
+        sizes = {name: self.node_size(name) for name in spots}
+        return separate(spots, sizes, fixed, QRectF(self.rect())), sizes
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        spots = self.positions()
+        spots, sizes = self.positions()
         color = QColor(self.colors.accent)
         color.setAlpha(190)
-        for k, (a, b) in enumerate(self.edges):
+        for k, (a, b, _) in enumerate(self.edges):
             if a in spots and b in spots:
                 branch(painter, spots[a], spots[b], 2.6, 1.1, color, k, 1, .2, self.traits, QRectF(self.rect()))
+        for a, b, label in self.edges:
+            if label and a in spots and b in spots:
+                pill(painter, (spots[a] + spots[b]) / 2, label, self.colors)
         self.boxes = {}
+        metrics = painter.fontMetrics()
         for name, centre in spots.items():
-            box = painter.fontMetrics().boundingRect(name).adjusted(-9, -5, 9, 5)
+            box = QRect(QPoint(), sizes[name])
             box.moveCenter(centre.toPoint())
             painter.setPen(QPen(QColor(self.colors.text if name == self.current else self.colors.accent),
                                 2 if name == self.current else 1))
             painter.setBrush(QColor(self.colors.hover if name in self.people else self.colors.panel))
             painter.drawRoundedRect(box, 8, 8)
             painter.setPen(QColor(self.colors.text))
-            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+            if self.detail and self.texts.get(name):
+                title = box.adjusted(12, 8, -12, 0)
+                title.setHeight(metrics.height())
+                font = painter.font()
+                font.setBold(True)
+                painter.setFont(font)
+                painter.drawText(title, Qt.AlignmentFlag.AlignLeft, metrics.elidedText(name, Qt.TextElideMode.ElideRight, title.width()))
+                font.setBold(False)
+                painter.setFont(font)
+                painter.setPen(QColor(self.colors.muted))
+                painter.drawText(box.adjusted(12, 12 + metrics.height(), -12, -6), Qt.TextFlag.TextWordWrap, self.texts[name])
+            else:
+                painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
             self.boxes[name] = box
         if not self.nodes:
             painter.setPen(QColor(self.colors.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, 'Enlaza notas con [[Nombre]] y aparecerán aquí.')
 
     def mousePressEvent(self, event):
+        point = event.position().toPoint()
         for name, box in self.boxes.items():
-            if box.contains(event.position().toPoint()):
-                self.on_open(name)
+            if box.contains(point):
+                self.drag = (name, point, point - box.center(), self.saved.get(name))
                 return
+
+    def mouseMoveEvent(self, event):
+        if self.drag and self.width() and self.height():
+            name, _, offset, _ = self.drag
+            centre = event.position().toPoint() - offset
+            self.saved[name] = [min(max(centre.x() / self.width(), 0), 1), min(max(centre.y() / self.height(), 0), 1)]
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if not self.drag:
+            return
+        name, start, _, before = self.drag
+        self.drag = None
+        if (event.position().toPoint() - start).manhattanLength() < 5:  # un clic, no un arrastre
+            if before is None:
+                self.saved.pop(name, None)
+            else:
+                self.saved[name] = before
+            self.on_open(name)
+        else:
+            self.on_move()
+
+
+def pill(painter, centre, text, colors):
+    """Etiqueta redondeada con texto (la de las ramas)."""
+    box = painter.fontMetrics().boundingRect(text).adjusted(-7, -3, 7, 3)
+    box.moveCenter(centre.toPoint())
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(colors.panel))
+    painter.drawRoundedRect(box, 6, 6)
+    painter.setPen(QColor(colors.accent))
+    painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
 
 class Mesa(QMainWindow):
@@ -961,6 +1046,7 @@ class Mesa(QMainWindow):
         self.chars_dock.setMinimumWidth(340)
         self.subtitles, self.armors, self.popup = {}, {}, None
         self.build_board_page()
+        self.build_notes_page()
         self.build_menus()
         self.resizeDocks([self.scenes_dock, self.chars_dock], [300, 430], Qt.Orientation.Horizontal)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
@@ -999,11 +1085,13 @@ class Mesa(QMainWindow):
         app.screenRemoved.connect(self.fill_screens)
         self.project_button = QPushButton()
         self.board_button = QPushButton('Mesa de personajes (F6)')
+        self.notes_button = QPushButton('Mapa de notas (F7)')
         row.addStretch()
         row.addWidget(QLabel('Pantalla:'))
         row.addWidget(self.screens)
         row.addWidget(self.project_button)
         row.addWidget(self.board_button)
+        row.addWidget(self.notes_button)
         row.addStretch()
         lay.addLayout(row)
         tools = QHBoxLayout()
@@ -1074,7 +1162,7 @@ class Mesa(QMainWindow):
         self.note_view.anchorClicked.connect(self.follow_link)
         self.note_editor = QPlainTextEdit(placeholderText='Escribe; [[Otra nota]] o [[Corvin Hale]] crea un enlace.')
         self.note_editor.textChanged.connect(self.save_note)
-        self.note_map = NoteMap(self.colors, self.traits, self.open_link_name)
+        self.note_map = NoteMap(self.colors, self.traits, self.open_link_name, self.note_moved)
         self.note_pages = QStackedWidget()
         for page in (self.note_view, self.note_editor, self.note_map):
             self.note_pages.addWidget(page)
@@ -1125,6 +1213,7 @@ class Mesa(QMainWindow):
     def new_note(self):
         name, ok = QInputDialog.getText(self, 'Nueva nota', 'Título de la nota:')
         if ok and name.strip():
+            self.show_view(0)  # se escribe en el panel de notas
             self.open_note(name.strip())
             self.note_buttons['edit'].setChecked(True)
 
@@ -1138,8 +1227,11 @@ class Mesa(QMainWindow):
             except OSError as error:
                 self.statusBar().showMessage(f'No se pudo crear la nota: {error}')
                 return
-        if self.board_mode():
-            self.toggle_board()
+        if not self.main_view():  # desde la mesa de personajes o el mapa de notas: encima, sin salir
+            self.refresh_note_list(select=self.note_pick.currentText())
+            self.refresh_note_map()
+            self.show_popup(path)
+            return
         self.note_buttons['map'].setChecked(False)
         self.refresh_note_list(select=path.stem)
 
@@ -1152,12 +1244,40 @@ class Mesa(QMainWindow):
             self.open_note(name)
 
     def refresh_note_map(self):
+        if not self.project:
+            return
         notes = {p.stem: p.read_text(encoding='utf-8') for p in self.notes_dir().glob('*.md')} \
             if self.notes_dir().is_dir() else {}
-        edges = [(name, target) for name, text in notes.items() for target in wikilinks(text) if target != name]
-        nodes = list(dict.fromkeys(list(notes) + [t for _, t in edges]))
+        edges = [(name, target, label) for name, text in notes.items()
+                 for target, label in wikilink_labels(text) if target != name]
+        nodes = list(dict.fromkeys(list(notes) + [t for _, t, _ in edges]))
         people = {Path(rel).stem for rel in self.project.characters}
-        self.note_map.set_graph(nodes, edges, people, self.note_pick.currentText())
+        texts = {name: excerpt(text) for name, text in notes.items()}
+        texts |= {name: self.subtitles.get(f'personajes/{name}.md', '') for name in people}
+        for view in (self.note_map, self.notes_full):
+            view.set_graph(nodes, edges, people, self.note_pick.currentText(), self.project.note_pos, texts)
+
+    def note_moved(self):
+        """Una nota arrastrada en un mapa: se guarda y el otro mapa la pone en el mismo sitio."""
+        self.save()
+        self.note_map.update()
+        self.notes_full.update()
+
+    def build_notes_page(self):
+        """Tercera cara de la ventana (F7): el mapa de notas en grande, con un trozo de cada nota."""
+        page, lay = panel()
+        row = QHBoxLayout()
+        for text, slot in (('◀ Volver al mapa (F7)', lambda: self.show_view(0)), ('Nueva nota…', self.new_note)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        row.addWidget(QLabel('Arrastra las notas para colocarlas; un clic abre la nota. [[Nota|texto]] pone texto en la rama.',
+                             objectName='muted'))
+        row.addStretch()
+        lay.addLayout(row)
+        self.notes_full = NoteMap(self.colors, self.traits, self.open_link_name, self.note_moved, detail=True)
+        lay.addWidget(self.notes_full, 1)
+        self.stack.addWidget(page)
 
     # ---------- tablas aleatorias (mods) ----------
 
@@ -1327,7 +1447,7 @@ class Mesa(QMainWindow):
 
     def build_board_page(self):
         """Segunda cara de la ventana: reparto | mapa de personajes con iniciativa y turnos | registro del combate."""
-        QShortcut(QKeySequence('Esc'), self, activated=lambda: self.board_mode() and self.toggle_board())
+        QShortcut(QKeySequence('Esc'), self, activated=lambda: self.show_view(0))
         center = QWidget()
         row = QHBoxLayout(center)
         roster, lay = panel()
@@ -1347,21 +1467,29 @@ class Mesa(QMainWindow):
         self.saved_docks = []
         self.update_combat_controls()
 
-    def board_mode(self):
-        return self.stack.currentIndex() == 1
+    def main_view(self):
+        return self.stack.currentIndex() == 0
 
-    def toggle_board(self):
-        """Cambia la forma de la ventana: mapa (escenas, música, fichas) ⇄ mesa de personajes."""
+    def show_view(self, index):
+        """Forma de la ventana: 0 mapa (escenas, música, fichas), 1 mesa de personajes, 2 mapa de notas.
+        Fuera del mapa los paneles laterales se esconden y al volver salen los que estaban."""
         docks = (self.scenes_dock, self.music_dock, self.chars_dock)
-        if self.board_mode():
-            self.stack.setCurrentIndex(0)
-            for dock in self.saved_docks:
-                dock.show()
-        else:
+        if self.main_view() and index != 0:
             self.saved_docks = [dock for dock in docks if dock.isVisible()]
             for dock in docks:
                 dock.hide()
-            self.stack.setCurrentIndex(1)
+        elif index == 0 and not self.main_view():
+            for dock in self.saved_docks:
+                dock.show()
+        self.stack.setCurrentIndex(index)
+        if index == 2:
+            self.refresh_note_map()
+
+    def toggle_board(self):
+        self.show_view(0 if self.stack.currentIndex() == 1 else 1)
+
+    def toggle_notes(self):
+        self.show_view(0 if self.stack.currentIndex() == 2 else 2)
 
     def build_board(self, lay):
         self.board = Board(self.colors, self.traits)
@@ -1441,7 +1569,9 @@ class Mesa(QMainWindow):
         self.project_button.clicked.connect(self.project_action.toggle)
         self.set_projecting(False)
         action(view, 'Mesa de personajes', self.toggle_board, 'F6')
+        action(view, 'Mapa de notas', self.toggle_notes, 'F7')
         self.board_button.clicked.connect(self.toggle_board)
+        self.notes_button.clicked.connect(self.toggle_notes)
         view.addSeparator()
         for dock in (self.scenes_dock, self.music_dock, self.chars_dock):
             view.addAction(dock.toggleViewAction())
@@ -1734,8 +1864,8 @@ class Mesa(QMainWindow):
         self.refresh_roster()
 
     def open_character(self, rel):
-        if self.board_mode():
-            self.show_sheet_popup(rel)
+        if not self.main_view():
+            self.show_popup(self.project.path(rel))
             return
         for i in range(self.chars.count()):
             if self.chars.item(i).data(Qt.ItemDataRole.UserRole) == rel:
@@ -1744,15 +1874,14 @@ class Mesa(QMainWindow):
                 self.chars_dock.show()
                 self.chars_dock.raise_()
 
-    def show_sheet_popup(self, rel):
-        """Ficha entera encima de la mesa de personajes, sin salir de ella."""
+    def show_popup(self, path):
+        """Ficha o nota entera encima de la mesa de personajes o del mapa de notas, sin salir de ellos."""
         if self.popup is None:
             self.popup = QDialog(self)
             self.popup.resize(640, 820)
             self.popup_view = QTextBrowser(openLinks=False)
             self.popup_view.anchorClicked.connect(self.follow_link)
             QVBoxLayout(self.popup).addWidget(self.popup_view)
-        path = self.project.path(rel)
         self.popup.setWindowTitle(path.stem)
         try:
             text = path.read_text(encoding='utf-8') if path.suffix.lower() in TEXTS else None
