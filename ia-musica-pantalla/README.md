@@ -30,11 +30,9 @@ compases ─┘        ^                                    │
 ```
 
 ## Preguntas abiertas
-- ¿De dónde salen los datos de entrenamiento (música etiquetada por motivo, capturas de pantalla)?
-- Si el DM elige qué mapa mostrar, el lugar podría salir del propio mapa (nombre o etiqueta) y el modelo de imagen quedaría como respaldo. ¿Cómo se cargan los mapas?
-- ¿Lista de lugares? ¿Y qué hacer si la imagen no se reconoce? (propuesta: quedarse en el último lugar conocido)
+- ¿De dónde salen los datos de entrenamiento (música etiquetada por motivo y lugar)?
+- ¿Lista de lugares?
 - ¿Qué soundfont usamos? General MIDI no trae laúd, pero un soundfont propio puede asignarlo a un programa.
-- Propuesta: dividirlo en **dos modelos pequeños**: pantalla → etiqueta de lugar, y (motivo + lugar + compases) → notas. Así el modelo de música no ve píxeles y puede entrenarse sin capturas.
 
 ## Decisiones
 - **Varios instrumentos** por escena (p. ej. violín de folk, flauta y laúd → tambores de guerra). Formato **MIDI**: cada canal lleva su instrumento (Program Change). Hay 16 canales y el canal 10 es percusión.
@@ -42,6 +40,14 @@ compases ─┘        ^                                    │
 - **Dos pantallas:**
   - **Pantalla del DM:** panel de control (pestaña de motivo, velocidad de transición, estado).
   - **Pantalla de los jugadores:** solo el mapa; ponen encima las figuritas físicas. La captura se toma de la imagen que se envía a esa pantalla (no con cámara), así que las figuritas no estorban.
-- **Formato lo más ligero posible:** la IA escribe tokens compactos (instrumento, nota, duración) y el reproductor los convierte en eventos MIDI en directo. No hace falta escribir archivos .mid.
+- **Formato: cuadrícula por compás.** Cada compás es un bloque fijo: por instrumento, 16 casillas (semicorcheas) con nota o silencio. El reproductor la convierte en eventos MIDI en directo; no hace falta escribir archivos .mid. Los tresillos y el rubato no caben: para música de fondo da igual (si hiciera falta, cuadrícula más fina).
+- **Generación por bloques ("block diffusion").** Entre compases se avanza en orden: cada compás nuevo mira los anteriores. Dentro de cada compás, el bloque entero se genera por difusión, rellenando casillas tapadas en varias pasadas. Elegido sobre el método nota a nota (tipo GPT) porque:
+  - **Transiciones:** se fija el último compás de la música vieja y el primero de la nueva, y la IA rellena los compases del medio.
+  - **Variaciones del bucle:** se tapa un 20–30 % del compás anterior y la IA rehace esa parte; cuánto se tapa decide cuánto cambia.
+  - **Instrumentos a la vez:** todas las voces del compás se generan juntas y se tienen en cuenta entre sí.
+  - Contra: hay menos material y ejemplos que para el método nota a nota.
 - **La pantalla y el motivo van por separado.** El motivo se elige a mano y manda (la pantalla puede fallar o estar desactualizada). La pantalla solo indica **el lugar**: pasto, muelle, mercado, mazmorra…
-
+- **El lugar se etiqueta al cargar el fondo, no en directo.** Cuando se añade un fondo en `mesa.py`, un modelo gratuito y ya entrenado (CLIP, local) lo compara con la lista de lugares y propone una etiqueta, que se guarda en `proyecto.json`. El DM puede corregirla. Si la confianza es baja, queda "desconocido" y la música sigue en el último lugar conocido.
+  - Por eso no se entrena ningún modelo de imagen ni se captura la pantalla de los jugadores: durante la partida, la escena activa ya trae su etiqueta.
+  - Solo se entrena el modelo de música: (motivo + lugar + compases) → notas, con música etiquetada y sin capturas.
+  - CLIP es opcional (pesa: `torch` + `open_clip`/`transformers`); sin él, el DM pone la etiqueta a mano.
