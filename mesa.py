@@ -40,6 +40,11 @@ IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
 PROJECTOR_TITLE = 'Mesa de juego · proyector'
+ABOUT = ('<b>Mesa de juego</b><br>© 2026 harasmeant · '
+         '<a href="https://github.com/harasmeant/Mesa-de-juego">github.com/harasmeant/Mesa-de-juego</a><br><br>'
+         'Código abierto con licencia Apache 2.0: puedes usarla, cambiarla y repartirla, pero tienes que mencionar '
+         'el proyecto original e incluir sus archivos LICENSE y NOTICE.<br><br>'
+         'Usa Qt for Python (PySide6) y Qt, con licencia LGPL v3: detalles en TERCEROS.md.')
 SHARE_WINDOW = 'Ventana para compartir (Discord, Meet…)'
 TEMPLATES = HERE / 'recursos' / 'plantillas'  # un .md por tipo de ficha; añadir uno crea un tipo nuevo
 # Mods: carpetas con tablas/ y plantillas/ en .md. Solo datos, nunca código: compartirlos no puede hacer daño.
@@ -1916,6 +1921,11 @@ class Mesa(QMainWindow):
         action(game, 'Contraseña de máster…', self.set_master_password)
         game.addSeparator()
         action(game, 'Unirse a una partida (jugador)…', self.join)
+        about = bar.addMenu('A&yuda')
+        action(about, 'Acerca de Mesa de juego', self.about)
+
+    def about(self):
+        QMessageBox.about(self, 'Acerca de Mesa de juego', ABOUT)
 
     # ---------- jugadores en red ----------
 

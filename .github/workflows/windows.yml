@@ -22,6 +22,7 @@ jobs:
       - run: pip install PySide6==6.8.2.1 pyinstaller
       - run: python test_mesa.py
       - run: pyinstaller --noconfirm --windowed --name "Mesa de juego" --add-data "recursos:recursos" --add-data "ejemplos:ejemplos" mesa.py
+      - run: Copy-Item LICENSE, NOTICE, TERCEROS.md "dist/Mesa de juego/"  # la licencia y el aviso viajan con el programa
       - run: Compress-Archive -Path "dist/Mesa de juego" -DestinationPath Mesa-de-juego-windows.zip
       - uses: actions/upload-artifact@v7
         with:

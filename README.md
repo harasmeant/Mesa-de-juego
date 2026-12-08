@@ -47,3 +47,7 @@ El mod de serie está en `recursos/mods/Básico/` (nombres, PNJ al vuelo, rumore
 ## Windows
 
 GitHub la construye en una máquina Windows (`.github/workflows/windows.yml`): en la pestaña **Actions → Windows → Run workflow** sale un zip descargable; con una etiqueta (`git tag v0.1 && git push --tags`) se publica además como release. Se descomprime y se abre `Mesa de juego.exe`. La primera vez copia la campaña de ejemplo a `Documentos/Mesa de juego/` y la abre.
+
+## Licencia
+
+Código abierto con licencia [Apache 2.0](LICENSE): puedes usarla, cambiarla y repartirla, también en proyectos de pago, pero tienes que **mencionar el proyecto original** («Mesa de juego, de harasmeant», con su enlace), incluir los archivos [LICENSE](LICENSE) y [NOTICE](NOTICE), y señalar qué archivos has cambiado. Las piezas de terceros (Qt/PySide6, con licencia LGPL v3) están en [TERCEROS.md](TERCEROS.md).
