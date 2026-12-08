@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "escenas": [],
+  "personajes": [
+    "personajes/Brenna Lanzagris.md",
+    "personajes/Tobin Lanzagris.md",
+    "personajes/Isolde Marren.md",
+    "personajes/Ysmerath.md",
+    "personajes/Corvin Hale.md"
+  ],
+  "estado": {
+    "personajes/Brenna Lanzagris.md": {
+      "mesa": true,
+      "pg": 22,
+      "pg_max": 28,
+      "temp": 0,
+      "estados": [],
+      "pos": [
+        20,
+        20
+      ]
+    },
+    "personajes/Tobin Lanzagris.md": {
+      "mesa": true,
+      "pg": 9,
+      "pg_max": 21,
+      "temp": 0,
+      "estados": [
+        "Envenenado"
+      ],
+      "pos": [
+        20,
+        390
+      ]
+    },
+    "personajes/Isolde Marren.md": {
+      "mesa": true,
+      "pg": 24,
+      "pg_max": 24,
+      "temp": 10,
+      "estados": [
+        "Inspiración"
+      ],
+      "pos": [
+        425,
+        200
+      ]
+    },
+    "personajes/Ysmerath.md": {
+      "mesa": true,
+      "pg": 150,
+      "pg_max": 150,
+      "temp": 0,
+      "estados": [],
+      "pos": [
+        830,
+        20
+      ]
+    },
+    "personajes/Corvin Hale.md": {
+      "mesa": true,
+      "pg": 45,
+      "pg_max": 58,
+      "temp": 0,
+      "estados": [
+        "Concentración"
+      ],
+      "pos": [
+        830,
+        390
+      ]
+    }
+  }
+}

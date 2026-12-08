@@ -6,20 +6,24 @@ Un proyecto es una carpeta Nombre.mesa/ con proyecto.json, imagenes/ y personaje
 Los archivos importados se copian dentro, así el proyecto se puede mover entero."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette,
+                           QIntValidator, QPen, QPixmap)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDockWidget, QFileDialog, QGridLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QTextBrowser,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDockWidget, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+                               QSizePolicy, QSlider, QSpinBox, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 HERE = Path(__file__).resolve().parent
 PROJECTS = HERE / 'proyectos'
@@ -28,6 +32,7 @@ IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
 IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
 PROJECTOR_TITLE = 'Mesa de juego · proyector'
+TEMPLATES = HERE / 'recursos' / 'plantillas'  # un .md por tipo de ficha; añadir uno crea un tipo nuevo
 
 # PrOSperus instalado o, si no, el del repositorio. Sin él: paleta fija y sin filigrana.
 for _path in ('/usr/lib/prosperus', str(Path.home() / 'Proyectos/PrOSperus-desktop/desktop')):
@@ -36,8 +41,9 @@ for _path in ('/usr/lib/prosperus', str(Path.home() / 'Proyectos/PrOSperus-deskt
 try:
     from prosperus.theme_state import current_palette, current_traits, state_dir
     from prosperus.window_frame import attach_frame
+    from prosperus.branches import branch  # las ramas del mapa de PrOSperus enlazan los personajes
 except ImportError:
-    attach_frame = None
+    attach_frame = branch = None
 
 FALLBACK = SimpleNamespace(base='#171411', panel='#231e1b', card='#2c2724', hover='#3c3530', border='#524942',
                            accent='#c5b8af', text='#e6e4e2', muted='#a79f99', shade='#0f0d0b')
@@ -84,6 +90,97 @@ def build_prompt(scene):
     return text + ('. ' + intent if intent else '')
 
 
+# Estado en vivo de cada ficha (en proyecto.json, no en la ficha: la ficha es el personaje, esto es la partida).
+DEFAULT_STATE = {'mesa': False, 'pg': 10, 'pg_max': 10, 'temp': 0, 'estados': []}
+CONDITIONS = ['Agarrado', 'Apresado', 'Asustado', 'Aturdido', 'Cegado', 'Derribado', 'Ensordecido', 'Envenenado',
+              'Hechizado', 'Incapacitado', 'Inconsciente', 'Invisible', 'Paralizado', 'Petrificado', 'Agotamiento',
+              'Concentración', 'Inspiración']
+LINK = re.compile(r'\[([^\]]+)\]\(<?([^)>]+\.md)>?\)')
+
+
+def apply_hp(state, delta):
+    """Daño (delta < 0): primero se van los temporales y no baja de 0. Curación: no pasa del máximo."""
+    if delta < 0:
+        absorbed = min(state['temp'], -delta)
+        state['temp'] -= absorbed
+        state['pg'] = max(0, state['pg'] + delta + absorbed)
+    else:
+        state['pg'] = min(state['pg_max'], state['pg'] + delta)
+
+
+def relations(text):
+    """Enlaces de una ficha a otras: [(archivo, etiqueta)]. La etiqueta es lo que va delante del enlace en su
+    línea; lo de detrás es detalle para la ficha: «- Bruja de [Ysmerath](<Ysmerath.md>): le debe…» → 'Bruja de'."""
+    found = []
+    for line in text.splitlines():
+        for m in LINK.finditer(line):
+            label = LINK.sub(r'\1', line[:m.start()]).replace('*', '').strip(' -:·,')
+            found.append((unquote(Path(m.group(2)).name), label))
+    return found
+
+
+def thue_morse(k):
+    """0 1 1 0 1 0 0 1…: la sucesión ABBA BAAB."""
+    return bin(k).count('1') % 2
+
+
+# Tablas de reparto justo de turnos (Stand-up Maths) para 2 a 24 personas: {n: filas}. Cada fila son dos
+# rondas (la segunda, la primera al revés); A = la iniciativa más alta, B la siguiente… Con 2 es ABBA BAAB.
+FAIR_TURNS = json.loads((HERE / 'recursos' / 'turnos-justos.json').read_text(encoding='utf-8'))
+
+
+def turn_order(initiatives, round_number):
+    """Orden de la ronda según la tabla de turnos justos: así ir el primero se reparte y nadie va siempre
+    delante. Empates de iniciativa: por nombre, para que sea estable."""
+    ranked = sorted(initiatives, key=lambda rel: (-initiatives[rel], rel))
+    n, rows = len(ranked), FAIR_TURNS.get(str(len(ranked)))
+    if not rows:
+        # shortcut: con más de 24 no hay tabla y se alterna ronda a ronda (ABBA); ampliar las tablas si hace falta
+        return ranked[::-1] if thue_morse(round_number - 1) else ranked
+    k = (round_number - 1) % (2 * len(rows))  # pasadas las 200 rondas, la tabla vuelve a empezar
+    half = rows[k // 2][k % 2 * n:(k % 2 + 1) * n]
+    return [ranked[ord(letter) - ord('A')] for letter in half]
+
+
+class Combat:
+    """Rondas y turnos de un combate."""
+
+    def __init__(self, initiatives):
+        self.initiatives, self.round, self.turn = dict(initiatives), 1, 0
+
+    def order(self):
+        return turn_order(self.initiatives, self.round)
+
+    def current(self):
+        return self.order()[self.turn]
+
+    def advance(self):
+        """Pasa al siguiente turno; True si empieza una ronda nueva."""
+        self.turn += 1
+        if self.turn >= len(self.initiatives):
+            self.round, self.turn = self.round + 1, 0
+            return True
+        return False
+
+    def sync(self, initiatives):
+        """Alguien entra, sale o cambia su iniciativa: el turno sigue con quien lo tenía."""
+        current = self.current()
+        self.initiatives = dict(initiatives)
+        order = self.order()
+        self.turn = order.index(current) if current in order else min(self.turn, max(len(order) - 1, 0))
+
+
+def summary(text):
+    """Subtítulo de la ficha: la primera línea tras el título, hasta el primer «·» y sin su etiqueta.
+    «**Clase y nivel:** Guerrera 3 · …» → 'Guerrera 3'; «*El Obispo Gris · humano*» → 'El Obispo Gris'."""
+    for line in text.splitlines():
+        line = line.replace('*', '').strip()
+        if line and not line.startswith(('#', '|', '-', '>')):
+            first = line.split('·')[0]
+            return first.split(':', 1)[-1].strip()
+    return ''
+
+
 def new_scene(image):
     return {'image': str(image), 'style': 'Folk medieval', 'intent': '', 'params': dict(DEFAULT_PARAMS)}
 
@@ -101,6 +198,13 @@ class Project:
             raise ValueError('proyecto.json no es un proyecto')
         self.scenes = [normalize(s) for s in data.get('escenas', [])]
         self.characters = list(data.get('personajes', []))
+        self.state = dict(data.get('estado', {}))
+
+    def char_state(self, rel):
+        state = self.state.setdefault(rel, {})
+        for key, value in DEFAULT_STATE.items():
+            state.setdefault(key, list(value) if isinstance(value, list) else value)
+        return state
 
     @classmethod
     def create(cls, folder):
@@ -111,22 +215,39 @@ class Project:
         return cls(folder)
 
     def save(self):
-        data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters}
-        tmp = self.folder / 'proyecto.json.tmp'
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        tmp.replace(self.folder / 'proyecto.json')  # atómico: un corte no deja el proyecto a medias
+        data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state}
+        write_atomic(self.folder / 'proyecto.json', json.dumps(data, ensure_ascii=False, indent=2))
+
+    def free_path(self, sub, name):
+        """Ruta dentro de sub/ que no pisa otro archivo del mismo nombre (taberna.png, taberna_2.png…)."""
+        name = Path(name)
+        (self.folder / sub).mkdir(exist_ok=True)  # git no guarda carpetas vacías (p. ej. en ejemplos/)
+        target, n = self.folder / sub / name.name, 2
+        while target.exists():
+            target, n = self.folder / sub / f'{name.stem}_{n}{name.suffix}', n + 1
+        return target
 
     def import_file(self, source, sub):
-        """Copia el archivo dentro del proyecto sin pisar otro del mismo nombre; devuelve su ruta relativa."""
-        source = Path(source)
-        target, n = self.folder / sub / source.name, 2
-        while target.exists():
-            target, n = self.folder / sub / f'{source.stem}_{n}{source.suffix}', n + 1
+        """Copia el archivo dentro del proyecto; devuelve su ruta relativa."""
+        target = self.free_path(sub, Path(source).name)
         shutil.copy2(source, target)
         return f'{sub}/{target.name}'
 
+    def new_character(self, template, name):
+        """Ficha nueva a partir de una plantilla; {nombre} se cambia por el nombre. Devuelve su ruta relativa."""
+        target = self.free_path('personajes', name.replace('/', '-') + '.md')
+        target.write_text(Path(template).read_text(encoding='utf-8').replace('{nombre}', name), encoding='utf-8')
+        return f'personajes/{target.name}'
+
     def path(self, rel):
         return self.folder / rel
+
+
+def write_atomic(path, text):
+    """Atómico: un corte no deja el archivo a medias."""
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(text, encoding='utf-8')
+    tmp.replace(path)
 
 
 def load_theme():
@@ -167,6 +288,15 @@ def stylesheet(c):
     QSlider::handle:horizontal {{ background: {c.accent}; width: 14px; margin: -6px 0; border-radius: 7px; }}
     QLabel#muted {{ color: {c.muted}; font-size: 12px; }}
     QMenuBar, QMenu {{ background: {c.panel}; }}
+    QListWidget#roster::item {{ background: {rgba(c.card, 235)}; border: 1px solid {c.border}; border-radius: 8px;
+        padding: 8px; margin: 3px 0; }}
+    QListWidget#roster::item:selected {{ border: 1px solid {c.accent}; }}
+    QFrame#card {{ background: {rgba(c.card, 235)}; border: 1px solid {c.accent}; border-radius: 10px; }}
+    QFrame#card QPushButton {{ max-width: 34px; }}
+    QFrame#card[turno="true"] {{ border: 3px solid {c.text}; background: {rgba(c.hover, 245)}; }}
+    QFrame#card QLabel {{ background: transparent; }}
+    QProgressBar {{ background: {c.base}; border: 1px solid {c.border}; border-radius: 5px; text-align: center; }}
+    QProgressBar::chunk {{ background: {rgba(c.accent, 150)}; border-radius: 4px; }}
     QMenuBar::item:selected, QMenu::item:selected {{ background: {c.hover}; }}
     """
 
@@ -219,6 +349,366 @@ class Projector(StagePainting, QOpenGLWidget):
         self.setCursor(Qt.CursorShape.BlankCursor)  # sin puntero encima del mapa
 
 
+def shield_path(r):
+    """Escudo heráldico dentro del rectángulo r."""
+    path = QPainterPath(r.topLeft())
+    path.quadTo(QPointF(r.center().x(), r.top() + 6), r.topRight())
+    path.lineTo(r.right(), r.top() + r.height() * .45)
+    path.quadTo(QPointF(r.right(), r.top() + r.height() * .8), QPointF(r.center().x(), r.bottom()))
+    path.quadTo(QPointF(r.left(), r.top() + r.height() * .8), QPointF(r.left(), r.top() + r.height() * .45))
+    path.closeSubpath()
+    return path
+
+
+class Shield(QLineEdit):
+    """Escudo de iniciativa: se escribe encima."""
+
+    def __init__(self, colors, state, on_change):
+        super().__init__(state.get('ini', ''), alignment=Qt.AlignmentFlag.AlignCenter, maxLength=3)
+        self.colors = colors
+        self.setValidator(QIntValidator(-9, 99, self))
+        self.setFixedSize(48, 56)
+        self.setToolTip('Iniciativa')
+        self.setStyleSheet('QLineEdit { background: transparent; border: none; padding: 0 0 10px 0;'
+                           ' font-size: 18px; font-weight: bold; }')
+        self.state, self.on_change = state, on_change
+        self.textChanged.connect(self.store)
+
+    def store(self, text):
+        self.state['ini'] = text
+        self.on_change()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = shield_path(QRectF(self.rect()).adjusted(3, 3, -3, -2))
+        painter.fillPath(path, QColor(self.colors.base))
+        painter.strokePath(path, QPen(QColor(self.colors.accent), 2))
+        painter.end()
+        super().paintEvent(event)
+
+
+class Card(QFrame):
+    """Ficha en la mesa: vida y estados en vivo. Se arrastra por el fondo de la tarjeta."""
+
+    def __init__(self, board, rel, state, on_change, on_open):
+        super().__init__(board)
+        self.rel, self.state, self.on_change, self.grab, self.home = rel, state, on_change, None, QPoint()
+        self.setObjectName('card')
+        self.setMinimumWidth(250)
+        self.setMaximumWidth(250)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)  # crece con sus estados y enlaces
+        top = QHBoxLayout()
+        self.title = QLabel(f'<a href="{rel}" style="color: {board.colors.text}; text-decoration: none;">'
+                            f'<b>{Path(rel).stem}</b></a>', wordWrap=True, objectName='title')
+        self.title.linkActivated.connect(on_open)
+        top.addWidget(self.title, 1)
+        lay.addLayout(top)
+        self.bar = QProgressBar()
+        lay.addWidget(self.bar)
+        row = QHBoxLayout()
+        self.amount = QLineEdit(placeholderText='-5 daño · 3 cura')
+        self.amount.returnPressed.connect(self.apply_amount)
+        for text, delta in (('−1', -1), ('+1', 1)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _=False, d=delta: self.hp(d))
+            row.addWidget(button)
+        row.insertWidget(1, self.amount)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        self.spins = {}
+        for key, text in (('pg_max', 'Máx'), ('temp', 'Temp')):
+            spin = QSpinBox(maximum=999, value=state[key])
+            spin.valueChanged.connect(lambda v, k=key: self.set_value(k, v))
+            row.addWidget(QLabel(text, objectName='muted'))
+            row.addWidget(spin)
+            self.spins[key] = spin
+        conditions = QToolButton(text='Estados', popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(conditions)
+        for name in CONDITIONS:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(name in state['estados'])
+            action.toggled.connect(lambda on, n=name: self.toggle(n, on))
+        conditions.setMenu(menu)
+        top.addWidget(conditions)
+        lay.addLayout(row)
+        self.chips = QLabel(wordWrap=True)
+        self.links = QLabel(wordWrap=True, objectName='muted')
+        self.links.linkActivated.connect(on_open)
+        lay.addWidget(self.chips)
+        lay.addWidget(self.links)
+        self.shield = Shield(board.colors, state, on_change)
+        self.shield.setVisible(board.initiative)
+        lay.addWidget(self.shield, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.refresh()
+
+    def refresh(self):
+        s = self.state
+        self.bar.setMaximum(max(s['pg_max'], 1))
+        self.bar.setValue(min(s['pg'], s['pg_max']))
+        self.bar.setFormat(f"PG {s['pg']}/{s['pg_max']}" + (f" +{s['temp']}" if s['temp'] else '')
+                           + (' · ¡caído!' if s['pg'] == 0 and s['pg_max'] else ''))
+        self.spins['temp'].blockSignals(True)
+        self.spins['temp'].setValue(s['temp'])  # el daño gasta temporales
+        self.spins['temp'].blockSignals(False)
+        self.chips.setText(' · '.join(s['estados']))
+        self.chips.setVisible(bool(s['estados']))
+
+    def changed(self):
+        self.refresh()
+        self.on_change()
+
+    def hp(self, delta):
+        apply_hp(self.state, delta)
+        self.changed()
+
+    def apply_amount(self):
+        try:
+            self.hp(int(self.amount.text().replace('−', '-').replace(' ', '')))
+            self.amount.clear()
+        except ValueError:
+            self.amount.selectAll()
+
+    def set_value(self, key, value):
+        self.state[key] = value
+        if key == 'pg_max':
+            self.state['pg'] = min(self.state['pg'], value)
+        self.changed()
+
+    def toggle(self, name, on):
+        estados = self.state['estados']
+        if on and name not in estados:
+            estados.append(name)
+        elif not on and name in estados:
+            estados.remove(name)
+        self.changed()
+
+    def mousePressEvent(self, event):
+        self.grab = event.position().toPoint()
+        self.raise_()
+
+    def mouseMoveEvent(self, event):
+        if self.grab is not None:
+            parent = self.parentWidget()
+            pos = self.mapToParent(event.position().toPoint()) - self.grab
+            pos.setX(max(0, min(pos.x(), parent.width() - self.width())))
+            pos.setY(max(0, min(pos.y(), parent.height() - self.height())))
+            self.move(pos)
+            parent.redraw()  # las ramas y las flechas siguen a la tarjeta
+
+    def mouseReleaseEvent(self, event):
+        if self.grab is not None:
+            self.grab = None
+            self.home = self.pos()
+            self.state['pos'] = [self.x(), self.y()]
+            self.on_change()
+
+
+ATTACK = QColor('#c8423b')
+BIG_CARD = ('QFrame#card { border-width: 3px; }'
+            ' QLabel, QPushButton, QLineEdit, QSpinBox, QToolButton, QProgressBar { font-size: 17px; }'
+            ' QLabel#title { font-size: 22px; } QProgressBar { min-height: 30px; } QPushButton { max-width: 48px; }')
+
+
+class Overlay(QWidget):
+    """Capa de dibujo del combate, por encima de las tarjetas: flechas de ataque, escudos de defensa y
+    descripciones. Solo recoge el ratón mientras la herramienta de atacar está puesta."""
+
+    def __init__(self, board):
+        super().__init__(board)
+        self.board, self.drag = board, None
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def centre(self, rel):
+        return QPointF(self.board.cards[rel].geometry().center())
+
+    def paintEvent(self, event):
+        b = self.board
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        arrows = [(self.centre(a), self.centre(t)) for a, t in b.arrows if a in b.cards and t in b.cards]
+        if self.drag and b.current in b.cards:
+            arrows.append((self.centre(b.current), QPointF(self.drag)))
+        for start, end in arrows:
+            arrow(painter, start, end)
+        for rel in b.defending & b.cards.keys():
+            box = QRectF(QPointF(b.cards[rel].geometry().topRight() + QPoint(-22, -16)), QSize(36, 42))
+            path = shield_path(box)
+            painter.fillPath(path, QColor(b.colors.accent))
+            painter.strokePath(path, QPen(QColor(b.colors.base), 2))
+        for rel, text in b.notes.items():
+            if rel in b.cards:
+                g = b.cards[rel].geometry()
+                y = g.bottom() + 16 if g.bottom() + 32 < self.height() else g.top() - 16  # sin sitio debajo: encima
+                b.draw_label(painter, QPointF(g.center().x(), y), text if len(text) <= 60 else text[:59] + '…')
+
+    def mousePressEvent(self, event):
+        self.drag = event.position().toPoint()
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        self.drag = event.position().toPoint()
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self.drag = None
+        self.update()
+        target = next((rel for rel, card in self.board.cards.items()
+                       if card.geometry().contains(event.position().toPoint())), None)
+        if target and target != self.board.current:
+            self.board.on_attack(target)
+
+
+def arrow(painter, start, end):
+    """Flecha de ataque: hasta el borde de la punta, con cabeza triangular."""
+    line = end - start
+    length = (line.x() ** 2 + line.y() ** 2) ** .5
+    if length < 1:
+        return
+    unit = line / length
+    side = QPointF(-unit.y(), unit.x())
+    painter.setPen(QPen(ATTACK, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(start, end - unit * 14)
+    head = QPainterPath(end)
+    head.lineTo(end - unit * 20 + side * 10)
+    head.lineTo(end - unit * 20 - side * 10)
+    head.closeSubpath()
+    painter.fillPath(head, ATTACK)
+
+
+class Board(QWidget):
+    """Mesa de personajes: las fichas marcadas y, entre ellas, ramas de PrOSperus con su relación."""
+
+    def __init__(self, colors, traits):
+        super().__init__()
+        self.colors, self.traits, self.cards, self.links, self.initiative = colors, traits, {}, [], False
+        # Combate: quién tiene el turno y lo dibujado en la ronda.
+        self.current, self.arrows, self.defending, self.notes, self.on_attack = None, [], set(), {}, None
+        self.overlay = Overlay(self)
+        self.setMinimumSize(1100, 700)
+
+    def resizeEvent(self, event):
+        self.overlay.setGeometry(self.rect())
+
+    def set_attacking(self, on):
+        self.overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not on)
+
+    def set_current(self, rel):
+        """Quien tiene el turno: tarjeta más grande (crece desde su centro), por delante y con halo."""
+        self.current = rel
+        for card in self.cards.values():
+            on = card.rel == rel
+            if bool(card.property('turno')) != on:
+                centre = card.geometry().center()
+                card.setProperty('turno', on)
+                card.setStyleSheet(BIG_CARD if on else '')
+                card.setMinimumWidth(340 if on else 250)
+                card.setMaximumWidth(340 if on else 250)
+                card.adjustSize()
+                if on:
+                    card.home = card.pos()  # al acabar su turno vuelve justo aquí
+                    x = max(0, min(centre.x() - card.width() // 2, self.width() - card.width()))
+                    y = max(0, min(centre.y() - card.height() // 2, self.height() - card.height()))
+                    card.move(x, y)
+                else:
+                    card.move(card.home)
+            if on:
+                card.raise_()
+        self.overlay.raise_()
+        self.redraw()
+
+    def redraw(self):
+        self.update()
+        self.overlay.update()
+
+    def set_cards(self, states, on_change, on_open):
+        for card in self.cards.values():
+            card.hide()  # deleteLater espera a la siguiente vuelta del bucle: que no asome mientras
+            card.deleteLater()
+        self.cards = {}
+        for rel, state in states:
+            card = Card(self, rel, state, on_change, on_open)
+            card.adjustSize()
+            card.move(QPoint(*state['pos']) if 'pos' in state else self.free_spot(card))
+            card.show()
+            self.cards[rel] = card
+        self.overlay.raise_()
+        self.set_current(self.current)
+        self.set_links(self.links)
+
+    def free_spot(self, card):
+        """Primer hueco de la rejilla donde la tarjeta nueva no pisa a ninguna."""
+        taken = [c.geometry().adjusted(-10, -10, 10, 10) for c in self.cards.values()]
+        for i in range(40):
+            spot = QRect(QPoint(20 + i % 4 * 270, 20 + i // 4 * 330), card.size())
+            if not any(spot.intersects(t) for t in taken):
+                return spot.topLeft()
+        return QPoint(20, 20)
+
+    def set_initiative(self, on):
+        self.initiative = on
+        for card in self.cards.values():
+            card.shield.setVisible(on)
+        self.redraw()  # las tarjetas cambian de alto: las ramas también
+
+    def set_links(self, links):
+        """links: [(origen, destino, etiqueta)] con rutas relativas de fichas."""
+        self.links = links
+        for rel, card in self.cards.items():
+            card.links.setText('<br>'.join(
+                f'{label} <a href="{dst}" style="color: {self.colors.accent};">{Path(dst).stem}</a>'.strip()
+                for src, dst, label in links if src == rel))
+        self.redraw()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.current in self.cards:  # halo detrás de quien tiene el turno
+            halo = QColor(self.colors.text)
+            painter.setPen(Qt.PenStyle.NoPen)
+            for k in range(14, 0, -1):
+                halo.setAlpha(int(70 * (1 - k / 14)))
+                painter.setBrush(halo)
+                painter.drawRoundedRect(QRectF(self.cards[self.current].geometry()).adjusted(-k * 2, -k * 2, k * 2, k * 2),
+                                        10 + k * 2, 10 + k * 2)
+        color = QColor(self.colors.accent)
+        color.setAlpha(190)
+        drawn = set()
+        for k, (src, dst, label) in enumerate(self.links):
+            if src not in self.cards or dst not in self.cards:
+                continue
+            a = QPointF(self.cards[src].geometry().center())
+            b = QPointF(self.cards[dst].geometry().center())
+            pair = frozenset((src, dst))
+            if pair not in drawn:  # una rama por pareja, aunque las dos fichas se enlacen
+                drawn.add(pair)
+                if branch:
+                    branch(painter, a, b, 3.2, 1.4, color, k, 2, .22, self.traits, QRectF(self.rect()))
+                else:
+                    path = QPainterPath(a)
+                    bend = QPointF(-(b - a).y(), (b - a).x()) * .15
+                    path.cubicTo(a + (b - a) * .3 + bend, a + (b - a) * .7 + bend, b)
+                    painter.strokePath(path, QPen(color, 2.4))
+            # En el tramo que no tapa ninguna tarjeta, cerca del origen: así se leen las dos direcciones.
+            boxes = [card.geometry().adjusted(-10, -10, 10, 10) for card in self.cards.values()]
+            free = [t / 40 for t in range(41) if not any(box.contains((a + (b - a) * (t / 40)).toPoint()) for box in boxes)]
+            if label and free:
+                self.draw_label(painter, a + (b - a) * free[len(free) // 4], label if len(label) <= 30 else label[:29] + '…')
+
+    def draw_label(self, painter, centre, text):
+        box = painter.fontMetrics().boundingRect(text).adjusted(-7, -3, 7, 3)
+        box.moveCenter(centre.toPoint())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.colors.panel))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor(self.colors.accent))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+
 class Mesa(QMainWindow):
     def __init__(self, theme):
         super().__init__()
@@ -236,6 +726,10 @@ class Mesa(QMainWindow):
         self.scenes_dock = self.build_scenes()
         self.music_dock = self.build_music()
         self.chars_dock = self.build_characters()
+        self.board_dock = self.build_board()
+        self.subtitles = {}
+        self.roster_dock = self.build_roster()
+        self.log_dock = self.build_log()
         self.build_menus()
         if prosperus and attach_frame:
             attach_frame(self, lambda: self.colors, lambda: self.traits)
@@ -351,14 +845,80 @@ class Mesa(QMainWindow):
         self.chars.currentItemChanged.connect(self.show_character)
         self.chars.itemDoubleClicked.connect(
             lambda item: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.char_path(item)))))
-        self.sheet = QTextBrowser()
-        button = QPushButton('Importar ficha…')
-        button.clicked.connect(self.import_characters)
+        self.sheet = QTextBrowser(openLinks=False)
+        self.sheet.anchorClicked.connect(self.follow_link)
+        self.sheet_edit = QPlainTextEdit(visible=False)
+        self.sheet_edit.textChanged.connect(self.save_sheet)
         lay.addWidget(self.chars)
         lay.addWidget(self.sheet, 2)
-        lay.addWidget(button)
+        lay.addWidget(self.sheet_edit, 2)
+        row = QHBoxLayout()
+        self.edit_button = QPushButton('Editar', checkable=True, enabled=False)
+        self.edit_button.toggled.connect(lambda _: self.show_character(self.chars.currentItem()))
+        for text, slot in (('Nueva ficha…', self.create_character), ('Importar ficha…', self.import_characters)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        row.addWidget(self.edit_button)
+        lay.addLayout(row)
         self.tabifyDockWidget(self.music_dock, dock)
         self.music_dock.raise_()
+        return dock
+
+    def build_board(self):
+        dock, w = self.dock('Mesa de personajes', Qt.DockWidgetArea.BottomDockWidgetArea)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.board = Board(self.colors, self.traits)
+        self.board.on_attack = self.attack
+        self.combat, self.combat_log, self.combat_file = None, [], None
+        self.initiative = QPushButton('Iniciativa', checkable=True)
+        self.initiative.setToolTip('Muestra un escudo en cada tarjeta para apuntar la iniciativa')
+        self.initiative.toggled.connect(self.board.set_initiative)
+        self.initiative.toggled.connect(lambda _: self.update_combat_controls())
+        self.turn_label = QLabel()
+        self.attack_tool = QPushButton('⚔ Atacar', checkable=True)
+        self.attack_tool.setToolTip('Arrastra desde cualquier punto hasta la tarjeta del objetivo')
+        self.attack_tool.toggled.connect(self.board.set_attacking)
+        row = QHBoxLayout()
+        row.addWidget(self.initiative)
+        self.combat_buttons = {}
+        for key, text, slot in (('start', 'Iniciar combate', self.start_combat), ('defend', '🛡 Defender', self.defend),
+                                ('describe', '✎ Describir acción', self.describe), ('next', 'Siguiente turno ▶', self.next_turn),
+                                ('end', 'Terminar combate', self.end_combat)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            self.combat_buttons[key] = button
+        row.addWidget(self.combat_buttons['start'])
+        row.addWidget(self.attack_tool)
+        for key in ('defend', 'describe', 'next', 'end'):
+            row.addWidget(self.combat_buttons[key])
+        row.addWidget(self.turn_label, 1)
+        lay.addLayout(row)
+        lay.addWidget(self.board)
+        self.update_combat_controls()
+        return dock
+
+    def build_log(self):
+        dock, w = self.dock('Combate', Qt.DockWidgetArea.RightDockWidgetArea)
+        lay = QVBoxLayout(w)
+        self.log_view = QListWidget(wordWrap=True)
+        lay.addWidget(self.log_view)
+        self.tabifyDockWidget(self.chars_dock, dock)
+        self.music_dock.raise_()
+        return dock
+
+    def build_roster(self):
+        """Todos los personajes como tarjetas; la casilla decide quién entra en la mesa de personajes."""
+        dock, w = self.dock('Reparto', Qt.DockWidgetArea.LeftDockWidgetArea)
+        lay = QVBoxLayout(w)
+        self.roster = QListWidget(objectName='roster', wordWrap=True)
+        self.roster.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.roster.itemChanged.connect(self.mark_character)
+        self.roster.itemClicked.connect(lambda item: self.open_character(item.data(Qt.ItemDataRole.UserRole)))
+        lay.addWidget(self.roster)
+        lay.addWidget(QLabel('Marca quién está en la mesa.', objectName='muted'))
+        self.splitDockWidget(self.scenes_dock, dock, Qt.Orientation.Vertical)
         return dock
 
     def build_menus(self):
@@ -376,6 +936,7 @@ class Mesa(QMainWindow):
         action(files, 'Abrir proyecto…', self.open_project, 'Ctrl+O')
         files.addSeparator()
         action(files, 'Importar imágenes…', self.import_images, 'Ctrl+I')
+        action(files, 'Nueva ficha de personaje…', self.create_character)
         action(files, 'Importar ficha de personaje…', self.import_characters)
         files.addSeparator()
         action(files, 'Salir', self.close, 'Ctrl+Q')
@@ -388,7 +949,7 @@ class Mesa(QMainWindow):
         self.project_button.clicked.connect(self.project_action.toggle)
         self.set_projecting(False)
         view.addSeparator()
-        for dock in (self.scenes_dock, self.music_dock, self.chars_dock):
+        for dock in (self.scenes_dock, self.roster_dock, self.music_dock, self.chars_dock, self.log_dock, self.board_dock):
             view.addAction(dock.toggleViewAction())
 
     # ---------- fondo con el estilo de PrOSperus ----------
@@ -515,15 +1076,207 @@ class Mesa(QMainWindow):
         item = QListWidgetItem(Path(rel).name)
         item.setData(Qt.ItemDataRole.UserRole, rel)
         self.chars.addItem(item)
+        card = QListWidgetItem()
+        card.setData(Qt.ItemDataRole.UserRole, rel)
+        card.setFlags(card.flags() | Qt.ItemFlag.ItemIsUserCheckable)  # marcada: sale en la mesa de personajes
+        card.setCheckState(Qt.CheckState.Checked if self.project.char_state(rel)['mesa'] else Qt.CheckState.Unchecked)
+        self.roster.addItem(card)
+        self.refresh_roster()
+
+    def refresh_roster(self):
+        """Texto de cada tarjeta del reparto: nombre, subtítulo de la ficha y vida."""
+        self.roster.blockSignals(True)  # cambiar el texto no es marcar
+        for i in range(self.roster.count()):
+            item = self.roster.item(i)
+            rel = item.data(Qt.ItemDataRole.UserRole)
+            s = self.project.char_state(rel)
+            lines = [Path(rel).stem, self.subtitles.get(rel, ''),
+                     f"PG {s['pg']}/{s['pg_max']}" + (' · ' + ', '.join(s['estados']) if s['estados'] else '')]
+            item.setText('\n'.join(line for line in lines if line))
+        self.roster.blockSignals(False)
+
+    def card_changed(self):
+        self.save()
+        self.refresh_roster()
+        self.update_combat_controls()
+
+    # ---------- combate ----------
+
+    def initiatives(self):
+        """Iniciativa escrita en el escudo de cada tarjeta de la mesa; None si falta alguna."""
+        try:
+            return {rel: int(card.shield.text()) for rel, card in self.board.cards.items()}
+        except ValueError:
+            return None
+
+    def update_combat_controls(self):
+        ready = self.initiative.isChecked() and bool(self.board.cards) and self.initiatives() is not None
+        if self.combat and ready:
+            self.combat.sync(self.initiatives())  # alguien entró, salió o cambió su iniciativa
+            self.show_turn(announce=False)
+        elif self.combat and not self.board.cards:
+            self.end_combat()
+        self.combat_buttons['start'].setVisible(ready and not self.combat)
+        for key in ('defend', 'describe', 'next', 'end'):
+            self.combat_buttons[key].setVisible(bool(self.combat))
+        self.attack_tool.setVisible(bool(self.combat))
+        self.initiative.setEnabled(not self.combat)  # los escudos no se esconden en mitad del combate
+        self.turn_label.setVisible(bool(self.combat))
+
+    def name(self, rel):
+        return Path(rel).stem
+
+    def log(self, text):
+        """Al panel y al archivo del combate, que se reescribe entero en cada línea (es corto)."""
+        line = f'R{self.combat.round} · {text}'
+        self.combat_log.append(line)
+        self.log_view.addItem(line)
+        self.log_view.scrollToBottom()
+        try:
+            self.combat_file.parent.mkdir(exist_ok=True)
+            write_atomic(self.combat_file, f'# {self.combat_file.stem}\n\n' + '\n'.join(f'- {x}' for x in self.combat_log) + '\n')
+        except OSError as error:
+            self.statusBar().showMessage(f'No se pudo guardar el registro: {error}')
+
+    def start_combat(self):
+        self.combat, self.combat_log = Combat(self.initiatives()), []
+        self.combat_file = self.project.path(f"combates/Combate {datetime.now():%Y-%m-%d %H.%M}.md")
+        self.log_view.clear()
+        self.board.arrows.clear()
+        self.board.defending.clear()
+        self.board.notes.clear()
+        self.log_dock.show()
+        self.log_dock.raise_()
+        self.log('Empieza el combate. Orden por iniciativa: ' + ', '.join(
+            f'{self.name(r)} ({v})' for r, v in sorted(self.combat.initiatives.items(), key=lambda x: -x[1])))
+        self.update_combat_controls()
+        self.show_turn()
+
+    def show_turn(self, announce=True):
+        current = self.combat.current()
+        if announce:
+            self.board.defending.discard(current)  # defenderse dura hasta su siguiente turno
+            self.board.notes.pop(current, None)
+            state = self.project.char_state(current)
+            self.log(f'Turno de {self.name(current)}' + (' (caído)' if state['pg'] == 0 and state['pg_max'] else ''))
+        self.board.set_current(current)
+        order = ' → '.join(f'<b>{self.name(r)}</b>' if r == current else self.name(r) for r in self.combat.order())
+        self.turn_label.setText(f'Ronda {self.combat.round}: {order}')
+
+    def next_turn(self):
+        self.attack_tool.setChecked(False)
+        if self.combat.advance():
+            self.board.arrows.clear()  # lo dibujado dura una ronda
+            self.board.notes.clear()
+            self.log(f'— Ronda {self.combat.round}: ' + ' → '.join(self.name(r) for r in self.combat.order()) + ' —')
+        self.show_turn()
+
+    def attack(self, target):
+        attacker = self.combat.current()
+        self.attack_tool.setChecked(False)
+        damage, ok = QInputDialog.getInt(self, 'Ataque', f'Daño de {self.name(attacker)} a {self.name(target)} '
+                                         '(0 = falla):', 0, 0, 999)
+        if not ok:
+            return
+        self.board.arrows.append((attacker, target))
+        state = self.project.char_state(target)
+        apply_hp(state, -damage)
+        self.board.cards[target].refresh()
+        guard = ' (se estaba defendiendo)' if target in self.board.defending else ''
+        result = f"{damage} de daño, le quedan {state['pg']}/{state['pg_max']}" if damage else 'falla'
+        self.log(f'{self.name(attacker)} ataca a {self.name(target)}{guard}: {result}'
+                 + (f' · ¡{self.name(target)} cae!' if damage and state['pg'] == 0 else ''))
+        self.card_changed()
+        self.board.redraw()
+
+    def defend(self):
+        current = self.combat.current()
+        self.board.defending.add(current)
+        self.log(f'{self.name(current)} se defiende')
+        self.board.redraw()
+
+    def describe(self):
+        current = self.combat.current()
+        text, ok = QInputDialog.getMultiLineText(self, 'Describir acción', f'¿Qué hace {self.name(current)}?')
+        text = ' '.join(text.split())
+        if ok and text:
+            self.board.notes[current] = text
+            self.log(f'{self.name(current)}: {text}')
+            self.board.redraw()
+
+    def end_combat(self):
+        if self.combat:
+            self.log(f'Fin del combate tras {self.combat.round} ronda(s).')
+        self.combat = None
+        self.attack_tool.setChecked(False)
+        self.board.arrows.clear()
+        self.board.defending.clear()
+        self.board.notes.clear()
+        self.board.set_current(None)
+        self.update_combat_controls()
+
+    def mark_character(self, item):
+        state = self.project.char_state(item.data(Qt.ItemDataRole.UserRole))
+        marked = item.checkState() == Qt.CheckState.Checked
+        if state['mesa'] != marked:
+            state['mesa'] = marked
+            self.save()
+            self.rebuild_board()
+
+    def rebuild_board(self):
+        rels = self.project.characters if self.project else []
+        self.board.set_cards([(rel, self.project.char_state(rel)) for rel in rels if self.project.char_state(rel)['mesa']],
+                             self.card_changed, self.open_character)
+        self.refresh_links()
+        self.update_combat_controls()  # quien entra o sale de la mesa entra o sale del combate
+
+    def refresh_links(self):
+        """Relaciones sacadas de los enlaces de cada ficha a otras ([Nombre](<Nombre.md>))."""
+        rels = [self.chars.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.chars.count())]
+        links = []
+        for rel in rels:
+            if Path(rel).suffix.lower() in TEXTS:
+                try:
+                    text = self.project.path(rel).read_text(encoding='utf-8')
+                except (OSError, UnicodeDecodeError):
+                    continue
+                links += [(rel, f'personajes/{name}', label) for name, label in relations(text)
+                          if f'personajes/{name}' in rels]
+                self.subtitles[rel] = summary(text)
+        self.board.set_links(links)
+        self.refresh_roster()
+
+    def open_character(self, rel):
+        for i in range(self.chars.count()):
+            if self.chars.item(i).data(Qt.ItemDataRole.UserRole) == rel:
+                self.chars.setCurrentRow(i)
+                self.chars_dock.show()
+                self.chars_dock.raise_()
+
+    def follow_link(self, url):
+        rel = f'personajes/{url.fileName()}'
+        if self.project and rel in self.project.characters:
+            self.open_character(rel)
+        else:
+            QDesktopServices.openUrl(url)
 
     def show_character(self, item, _previous=None):
         if item is None:
             self.sheet.clear()
+            self.edit_button.setEnabled(False)
             return
         path = self.char_path(item)
         suffix = path.suffix.lower()
+        self.edit_button.setEnabled(suffix in TEXTS)
+        editing = suffix in TEXTS and self.edit_button.isChecked()
+        self.sheet.setVisible(not editing)
+        self.sheet_edit.setVisible(editing)
         try:
-            if suffix == '.md':
+            if editing:
+                self.sheet_edit.blockSignals(True)  # cargar no es editar: que no lo vuelva a escribir
+                self.sheet_edit.setPlainText(path.read_text(encoding='utf-8'))
+                self.sheet_edit.blockSignals(False)
+            elif suffix == '.md':
                 self.sheet.setMarkdown(path.read_text(encoding='utf-8'))
             elif suffix in TEXTS:
                 self.sheet.setPlainText(path.read_text(encoding='utf-8'))
@@ -533,6 +1286,38 @@ class Mesa(QMainWindow):
                 self.sheet.setPlainText('Doble clic para abrirla con su programa.')
         except (OSError, UnicodeDecodeError) as error:
             self.sheet.setPlainText(f'No se puede leer: {error}')
+
+    def save_sheet(self):
+        """Se guarda en cada cambio, como el proyecto."""
+        item = self.chars.currentItem()
+        if item:
+            try:
+                write_atomic(self.char_path(item), self.sheet_edit.toPlainText())
+                self.refresh_links()
+            except OSError as error:
+                self.statusBar().showMessage(f'No se pudo guardar la ficha: {error}')
+
+    def create_character(self):
+        templates = sorted(TEMPLATES.glob('*.md'))
+        if not templates:
+            QMessageBox.warning(self, 'Nueva ficha', f'No hay plantillas en {TEMPLATES}.')
+            return
+        kind, ok = QInputDialog.getItem(self, 'Nueva ficha', 'Tipo de ficha:', [t.stem for t in templates], 0, False)
+        if not ok:
+            return
+        name, ok = QInputDialog.getText(self, 'Nueva ficha', 'Nombre del personaje:')
+        name = name.strip()
+        if not ok or not name or (not self.project and not self.new_project()):
+            return
+        try:
+            self.add_character(self.project.new_character(TEMPLATES / f'{kind}.md', name))
+        except OSError as error:
+            QMessageBox.warning(self, 'Nueva ficha', f'No se pudo crear: {error}')
+            return
+        self.save()
+        self.refresh_links()
+        self.open_character(self.project.characters[-1])
+        self.edit_button.setChecked(True)  # recién creada: se abre para rellenarla
 
     # ---------- proyectos ----------
 
@@ -563,9 +1348,12 @@ class Mesa(QMainWindow):
             QMessageBox.warning(self, 'Abrir proyecto', f'Esa carpeta no es un proyecto de la mesa.\n{error}')
 
     def load(self, project):
+        if self.combat:
+            self.end_combat()  # el registro se cierra en la sesión donde empezó
         self.project = None  # que vaciar las listas no guarde un proyecto vacío
         self.slides.clear()
         self.chars.clear()
+        self.roster.clear()
         self.scenes.clear()
         self.project = project
         for scene in project.scenes:
@@ -573,6 +1361,8 @@ class Mesa(QMainWindow):
         for rel in project.characters:
             self.add_character(rel)
         self.setWindowTitle(f'{project.folder.stem} · Mesa de juego')
+        self.rebuild_board()
+        QSettings('mesa-de-juego', 'mesa').setValue('ultimo', str(project.folder.resolve()))  # se reabre al arrancar
         self.slides.setCurrentRow(0 if project.scenes else -1)
         self.show_scene()
 
@@ -613,6 +1403,7 @@ class Mesa(QMainWindow):
                                     '*.jpeg *.webp);;Todos los archivos (*)', 'personajes'):
             self.add_character(rel)
         self.save()
+        self.refresh_links()
 
     def closeEvent(self, event):
         self.projector.close()
@@ -635,8 +1426,12 @@ def main():
     apply_palette(app, theme[0])
     window = Mesa(theme)
     window.show()
-    if len(sys.argv) > 1:
-        window.load(Project(sys.argv[1]))
+    folder = sys.argv[1] if len(sys.argv) > 1 else QSettings('mesa-de-juego', 'mesa').value('ultimo')
+    if folder:
+        try:
+            window.load(Project(folder))
+        except (OSError, ValueError) as error:  # movido o borrado: se arranca sin proyecto
+            window.statusBar().showMessage(f'No se pudo abrir {folder}: {error}')
     sys.exit(app.exec())
 
 
