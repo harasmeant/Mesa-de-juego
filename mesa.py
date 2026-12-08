@@ -18,9 +18,9 @@ from urllib.parse import unquote
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette,
-                           QIntValidator, QPen, QPixmap)
+                           QIntValidator, QKeySequence, QPen, QPixmap, QShortcut)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDockWidget, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
@@ -187,6 +187,12 @@ def summary(text):
     return ''
 
 
+def armor(text):
+    """Clase de armadura escrita en la ficha («**Clase de armadura:** 18 (…)» → '18'); '' si no la pone."""
+    m = re.search(r'Clase de armadura:\**\s*(\d+)', text)
+    return m.group(1) if m else ''
+
+
 def new_scene(image):
     return {'image': str(image), 'style': 'Folk medieval', 'intent': '', 'params': dict(DEFAULT_PARAMS)}
 
@@ -297,6 +303,9 @@ def stylesheet(c):
     QListWidget#roster::item {{ background: {rgba(c.card, 235)}; border: 1px solid {c.border}; border-radius: 8px;
         padding: 8px; margin: 3px 0; }}
     QListWidget#roster::item:selected {{ border: 1px solid {c.accent}; }}
+    QListWidget#minis::item {{ background: {rgba(c.card, 235)}; border: 1px solid {c.border}; border-radius: 8px;
+        margin: 4px 0; padding: 0; }}
+    QListWidget#minis::item:selected {{ border: 1px solid {c.accent}; }}
     QFrame#card {{ background: {rgba(c.card, 235)}; border: 1px solid {c.accent}; border-radius: 10px; }}
     QFrame#card QPushButton {{ max-width: 34px; }}
     QFrame#card[turno="true"] {{ border: 3px solid {c.text}; background: {rgba(c.hover, 245)}; }}
@@ -709,6 +718,73 @@ class Board(QWidget):
         painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
 
+def paint_backdrop(window):
+    """Fondo de PrOSperus con un velo oscuro, recortado a la ventana (window.backdrop, .backdrop_cache, .colors)."""
+    painter = QPainter(window)
+    if window.backdrop.isNull():
+        painter.fillRect(window.rect(), QColor(window.colors.base))
+        return
+    if window.backdrop_cache is None or window.backdrop_cache.size() != window.size():
+        scaled = window.backdrop.scaled(window.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                        Qt.TransformationMode.SmoothTransformation)
+        image = scaled.copy(QRect((scaled.width() - window.width()) // 2, (scaled.height() - window.height()) // 2,
+                                  window.width(), window.height()))
+        veil = QPainter(image)
+        shade = QColor(window.colors.shade)
+        shade.setAlpha(150)
+        veil.fillRect(image.rect(), shade)
+        veil.end()
+        window.backdrop_cache = image
+    painter.drawPixmap(0, 0, window.backdrop_cache)
+
+
+def panel():
+    """Recuadro con el fondo de los paneles (como los de la ventana principal)."""
+    widget = QWidget(objectName='dock')
+    widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+    return widget, QVBoxLayout(widget)
+
+
+class MiniCard(QWidget):
+    """Ficha reducida del panel Personajes: nombre, clase, vida, CA y estados."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)  # el clic es de la lista
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 22, 8)  # a la derecha, sitio para la barra de desplazamiento
+        lay.setSpacing(3)
+        self.name, self.subtitle, self.bar, self.extra = QLabel(), QLabel(objectName='muted'), QProgressBar(), QLabel()
+        self.bar.setFixedHeight(16)
+        for widget in (self.name, self.subtitle, self.bar, self.extra):
+            lay.addWidget(widget)
+
+    def show_state(self, name, subtitle, ca, state):
+        self.name.setText(f'<b>{name}</b>')
+        self.subtitle.setText(subtitle)
+        self.subtitle.setVisible(bool(subtitle))
+        self.bar.setMaximum(max(state['pg_max'], 1))
+        self.bar.setValue(min(state['pg'], state['pg_max']))
+        self.bar.setFormat(f"PG {state['pg']}/{state['pg_max']}" + (f" +{state['temp']}" if state['temp'] else ''))
+        extra = ([f'CA {ca}'] if ca else []) + state['estados']
+        self.extra.setText(' · '.join(extra))
+        self.extra.setVisible(bool(extra))
+
+
+class BoardWindow(QMainWindow):
+    """Segunda ventana (F6): reparto, mapa de personajes y combate, a pantalla completa en la del máster."""
+
+    def __init__(self, colors, traits, backdrop):
+        super().__init__()
+        self.colors, self.backdrop, self.backdrop_cache = colors, backdrop, None
+        self.setWindowTitle('Mesa de personajes · Mesa de juego')
+        attach_frame(self, lambda: self.colors, lambda: traits)
+        self.setContentsMargins(24, 22, 24, 24)
+
+    def paintEvent(self, event):
+        paint_backdrop(self)
+
+
 class Mesa(QMainWindow):
     def __init__(self, theme):
         super().__init__()
@@ -726,11 +802,10 @@ class Mesa(QMainWindow):
         self.scenes_dock = self.build_scenes()
         self.music_dock = self.build_music()
         self.chars_dock = self.build_characters()
-        self.board_dock = self.build_board()
-        self.subtitles = {}
-        self.roster_dock = self.build_roster()
-        self.log_dock = self.build_log()
+        self.subtitles, self.armors, self.popup = {}, {}, None
+        self.build_board_window()
         self.build_menus()
+        self.resizeDocks([self.scenes_dock, self.chars_dock], [300, 430], Qt.Orientation.Horizontal)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
         self.setContentsMargins(24, 22, 24, 24)  # menú y paneles por dentro de la filigrana de las esquinas
         self.show_scene()
@@ -765,10 +840,12 @@ class Mesa(QMainWindow):
         app.screenAdded.connect(self.fill_screens)
         app.screenRemoved.connect(self.fill_screens)
         self.project_button = QPushButton()
+        self.board_button = QPushButton('Mesa de personajes (F6)')
         row.addStretch()
         row.addWidget(QLabel('Pantalla:'))
         row.addWidget(self.screens)
         row.addWidget(self.project_button)
+        row.addWidget(self.board_button)
         row.addStretch()
         lay.addLayout(row)
         self.setCentralWidget(center)
@@ -794,7 +871,7 @@ class Mesa(QMainWindow):
         return dock
 
     def build_music(self):
-        dock, w = self.dock('Música', Qt.DockWidgetArea.RightDockWidgetArea)
+        dock, w = self.dock('Música', Qt.DockWidgetArea.LeftDockWidgetArea)
         grid = QGridLayout(w)
         self.style = QComboBox()
         self.style.addItems(STYLES)
@@ -826,6 +903,8 @@ class Mesa(QMainWindow):
         copy = QPushButton('Copiar prompt')
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.prompt.toPlainText()))
         grid.addWidget(copy, row + 3, 0, 1, 4)
+        self.tabifyDockWidget(self.scenes_dock, dock)  # Escenas o Música, en pestañas
+        self.scenes_dock.raise_()
         return dock
 
     def slider(self, key, also=None):
@@ -838,36 +917,78 @@ class Mesa(QMainWindow):
         return slider
 
     def build_characters(self):
+        """Personajes en ficha reducida; un clic despliega la ficha entera debajo y otro la pliega."""
         dock, w = self.dock('Personajes', Qt.DockWidgetArea.RightDockWidgetArea)
         lay = QVBoxLayout(w)
-        self.chars = QListWidget()
-        self.chars.currentItemChanged.connect(self.show_character)
+        self.chars = QListWidget(objectName='minis')
+        self.chars.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.chars.itemClicked.connect(self.toggle_sheet)
         self.chars.itemDoubleClicked.connect(
             lambda item: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.char_path(item)))))
+        self.shown = None  # la ficha desplegada
+        self.sheet_box, box = panel()
+        box.setContentsMargins(0, 0, 0, 0)
         self.sheet = QTextBrowser(openLinks=False)
         self.sheet.anchorClicked.connect(self.follow_link)
         self.sheet_edit = QPlainTextEdit(visible=False)
         self.sheet_edit.textChanged.connect(self.save_sheet)
-        lay.addWidget(self.chars)
-        lay.addWidget(self.sheet, 2)
-        lay.addWidget(self.sheet_edit, 2)
-        row = QHBoxLayout()
         self.edit_button = QPushButton('Editar', checkable=True, enabled=False)
-        self.edit_button.toggled.connect(lambda _: self.show_character(self.chars.currentItem()))
+        self.edit_button.toggled.connect(lambda _: self.show_character(self.shown))
+        box.addWidget(self.sheet)
+        box.addWidget(self.sheet_edit)
+        box.addWidget(self.edit_button)
+        self.sheet_box.hide()
+        lay.addWidget(self.chars, 1)
+        lay.addWidget(self.sheet_box, 2)
+        row = QHBoxLayout()
         for text, slot in (('Nueva ficha…', self.create_character), ('Importar ficha…', self.import_characters)):
             button = QPushButton(text)
             button.clicked.connect(slot)
             row.addWidget(button)
-        row.addWidget(self.edit_button)
         lay.addLayout(row)
-        self.tabifyDockWidget(self.music_dock, dock)
-        self.music_dock.raise_()
         return dock
 
-    def build_board(self):
-        dock, w = self.dock('Mesa de personajes', Qt.DockWidgetArea.BottomDockWidgetArea)
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(0, 0, 0, 0)
+    def toggle_sheet(self, item):
+        if item is self.shown and self.sheet_box.isVisible():
+            self.sheet_box.hide()
+            self.chars.clearSelection()
+        else:
+            self.show_character(item)
+
+    def build_board_window(self):
+        """Reparto | mapa de personajes con iniciativa y turnos | registro del combate."""
+        self.board_window = BoardWindow(self.colors, self.traits, self.backdrop)
+        QShortcut(QKeySequence('Esc'), self.board_window, activated=self.toggle_board)
+        center = QWidget()
+        row = QHBoxLayout(center)
+        roster, lay = panel()
+        roster.setFixedWidth(250)
+        self.build_roster(lay)
+        board, lay = panel()
+        self.build_board(lay)
+        self.log_panel, lay = panel()
+        self.log_panel.setFixedWidth(270)
+        lay.addWidget(QLabel('<b>Combate</b>'))
+        self.log_view = QListWidget(wordWrap=True)
+        lay.addWidget(self.log_view)
+        row.addWidget(roster)
+        row.addWidget(board, 1)
+        row.addWidget(self.log_panel)
+        self.board_window.setCentralWidget(center)
+        self.update_combat_controls()
+
+    def toggle_board(self):
+        """Abre o cierra la mesa de personajes, a pantalla completa en la pantalla de esta ventana."""
+        if self.board_window.isVisible():
+            self.board_window.hide()
+            self.activateWindow()
+            return
+        screen = self.screen()
+        self.board_window.setScreen(screen)
+        self.board_window.setGeometry(screen.geometry())
+        self.board_window.showFullScreen()
+
+    def build_board(self, lay):
         self.board = Board(self.colors, self.traits)
         self.board.on_attack = self.attack
         self.combat, self.combat_log, self.combat_file = None, [], None
@@ -875,14 +996,14 @@ class Mesa(QMainWindow):
         self.initiative.setToolTip('Muestra un escudo en cada tarjeta para apuntar la iniciativa')
         self.initiative.toggled.connect(self.board.set_initiative)
         self.initiative.toggled.connect(lambda _: self.update_combat_controls())
-        self.turn_label = QLabel()
+        self.turn_label = QLabel(wordWrap=True)  # en su propia línea: el orden de la ronda puede ser largo
         self.attack_tool = QPushButton('⚔ Atacar', checkable=True)
         self.attack_tool.setToolTip('Arrastra desde cualquier punto hasta la tarjeta del objetivo')
         self.attack_tool.toggled.connect(self.board.set_attacking)
         row = QHBoxLayout()
         row.addWidget(self.initiative)
         self.combat_buttons = {}
-        for key, text, slot in (('start', 'Iniciar combate', self.start_combat), ('defend', '🛡 Defender', self.defend),
+        for key, text, slot in (('start', 'Iniciar combate', self.start_combat), ('defend', 'Defender', self.defend),
                                 ('describe', '✎ Describir acción', self.describe), ('next', 'Siguiente turno ▶', self.next_turn),
                                 ('end', 'Terminar combate', self.end_combat)):
             button = QPushButton(text)
@@ -892,34 +1013,24 @@ class Mesa(QMainWindow):
         row.addWidget(self.attack_tool)
         for key in ('defend', 'describe', 'next', 'end'):
             row.addWidget(self.combat_buttons[key])
-        row.addWidget(self.turn_label, 1)
-        row.addStretch()  # sin combate el rótulo está oculto: que los botones no se estiren
+        row.addStretch()
         lay.addLayout(row)
-        lay.addWidget(self.board)
-        self.update_combat_controls()
-        return dock
+        lay.addWidget(self.turn_label)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QScrollArea.Shape.NoFrame)
+        scroll.setWidget(self.board)
+        scroll.viewport().setAutoFillBackground(False)
+        lay.addWidget(scroll, 1)
 
-    def build_log(self):
-        dock, w = self.dock('Combate', Qt.DockWidgetArea.RightDockWidgetArea)
-        lay = QVBoxLayout(w)
-        self.log_view = QListWidget(wordWrap=True)
-        lay.addWidget(self.log_view)
-        self.tabifyDockWidget(self.chars_dock, dock)
-        self.music_dock.raise_()
-        return dock
-
-    def build_roster(self):
+    def build_roster(self, lay):
         """Todos los personajes como tarjetas; la casilla decide quién entra en la mesa de personajes."""
-        dock, w = self.dock('Reparto', Qt.DockWidgetArea.LeftDockWidgetArea)
-        lay = QVBoxLayout(w)
+        lay.addWidget(QLabel('<b>Reparto</b>'))
         self.roster = QListWidget(objectName='roster', wordWrap=True)
+        self.roster.setTextElideMode(Qt.TextElideMode.ElideNone)  # líneas enteras, aunque ocupen dos
         self.roster.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.roster.itemChanged.connect(self.mark_character)
         self.roster.itemClicked.connect(lambda item: self.open_character(item.data(Qt.ItemDataRole.UserRole)))
         lay.addWidget(self.roster)
         lay.addWidget(QLabel('Marca quién está en la mesa.', objectName='muted'))
-        self.splitDockWidget(self.scenes_dock, dock, Qt.Orientation.Vertical)
-        return dock
 
     def build_menus(self):
         def action(menu, text, slot, *keys, checkable=False):
@@ -948,29 +1059,16 @@ class Mesa(QMainWindow):
         self.project_action = action(view, 'Proyector', self.set_projecting, 'F5', checkable=True)
         self.project_button.clicked.connect(self.project_action.toggle)
         self.set_projecting(False)
+        action(view, 'Mesa de personajes', self.toggle_board, 'F6')
+        self.board_button.clicked.connect(self.toggle_board)
         view.addSeparator()
-        for dock in (self.scenes_dock, self.roster_dock, self.music_dock, self.chars_dock, self.log_dock, self.board_dock):
+        for dock in (self.scenes_dock, self.music_dock, self.chars_dock):
             view.addAction(dock.toggleViewAction())
 
     # ---------- fondo con el estilo de PrOSperus ----------
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        if self.backdrop.isNull():
-            painter.fillRect(self.rect(), QColor(self.colors.base))
-            return
-        if self.backdrop_cache is None or self.backdrop_cache.size() != self.size():
-            scaled = self.backdrop.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                          Qt.TransformationMode.SmoothTransformation)
-            image = scaled.copy(QRect((scaled.width() - self.width()) // 2, (scaled.height() - self.height()) // 2,
-                                      self.width(), self.height()))
-            veil = QPainter(image)
-            shade = QColor(self.colors.shade)
-            shade.setAlpha(150)
-            veil.fillRect(image.rect(), shade)
-            veil.end()
-            self.backdrop_cache = image
-        painter.drawPixmap(0, 0, self.backdrop_cache)
+        paint_backdrop(self)
 
     # ---------- proyector ----------
 
@@ -1074,9 +1172,10 @@ class Mesa(QMainWindow):
         return self.project.path(item.data(Qt.ItemDataRole.UserRole))
 
     def add_character(self, rel):
-        item = QListWidgetItem(Path(rel).name)
+        item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, rel)
         self.chars.addItem(item)
+        self.chars.setItemWidget(item, MiniCard())
         card = QListWidgetItem()
         card.setData(Qt.ItemDataRole.UserRole, rel)
         card.setFlags(card.flags() | Qt.ItemFlag.ItemIsUserCheckable)  # marcada: sale en la mesa de personajes
@@ -1095,6 +1194,13 @@ class Mesa(QMainWindow):
                      f"PG {s['pg']}/{s['pg_max']}" + (' · ' + ', '.join(s['estados']) if s['estados'] else '')]
             item.setText('\n'.join(line for line in lines if line))
         self.roster.blockSignals(False)
+        for i in range(self.chars.count()):  # y las fichas reducidas de la ventana principal
+            item = self.chars.item(i)
+            rel = item.data(Qt.ItemDataRole.UserRole)
+            card = self.chars.itemWidget(item)
+            card.show_state(Path(rel).stem, self.subtitles.get(rel, ''), self.armors.get(rel, ''),
+                            self.project.char_state(rel))
+            item.setSizeHint(card.sizeHint() + QSize(0, 8))  # + el margen del recuadro
 
     def card_changed(self):
         self.save()
@@ -1123,6 +1229,7 @@ class Mesa(QMainWindow):
         self.attack_tool.setVisible(bool(self.combat))
         self.initiative.setEnabled(not self.combat)  # los escudos no se esconden en mitad del combate
         self.turn_label.setVisible(bool(self.combat))
+        self.log_panel.setVisible(bool(self.combat) or self.log_view.count() > 0)
 
     def name(self, rel):
         return Path(rel).stem
@@ -1146,8 +1253,6 @@ class Mesa(QMainWindow):
         self.board.arrows.clear()
         self.board.defending.clear()
         self.board.notes.clear()
-        self.log_dock.show()
-        self.log_dock.raise_()
         self.log('Empieza el combate. Orden por iniciativa: ' + ', '.join(
             f'{self.name(r)} ({v})' for r, v in sorted(self.combat.initiatives.items(), key=lambda x: -x[1])))
         self.update_combat_controls()
@@ -1243,16 +1348,43 @@ class Mesa(QMainWindow):
                     continue
                 links += [(rel, f'personajes/{name}', label) for name, label in relations(text)
                           if f'personajes/{name}' in rels]
-                self.subtitles[rel] = summary(text)
+                self.subtitles[rel], self.armors[rel] = summary(text), armor(text)
         self.board.set_links(links)
         self.refresh_roster()
 
     def open_character(self, rel):
+        if self.board_window.isVisible():
+            self.show_sheet_popup(rel)
+            return
         for i in range(self.chars.count()):
             if self.chars.item(i).data(Qt.ItemDataRole.UserRole) == rel:
                 self.chars.setCurrentRow(i)
+                self.show_character(self.chars.item(i))
                 self.chars_dock.show()
                 self.chars_dock.raise_()
+
+    def show_sheet_popup(self, rel):
+        """Ficha entera encima de la mesa de personajes, sin salir de ella."""
+        if self.popup is None:
+            self.popup = QDialog(self.board_window)
+            self.popup.resize(640, 820)
+            self.popup_view = QTextBrowser(openLinks=False)
+            self.popup_view.anchorClicked.connect(self.follow_link)
+            QVBoxLayout(self.popup).addWidget(self.popup_view)
+        path = self.project.path(rel)
+        self.popup.setWindowTitle(path.stem)
+        try:
+            text = path.read_text(encoding='utf-8') if path.suffix.lower() in TEXTS else None
+            if text is None:
+                self.popup_view.setPlainText('Esta ficha se abre desde la ventana principal (F6 para volver).')
+            elif path.suffix.lower() == '.md':
+                self.popup_view.setMarkdown(text)
+            else:
+                self.popup_view.setPlainText(text)
+        except (OSError, UnicodeDecodeError) as error:
+            self.popup_view.setPlainText(f'No se puede leer: {error}')
+        self.popup.show()
+        self.popup.raise_()
 
     def follow_link(self, url):
         rel = f'personajes/{url.fileName()}'
@@ -1262,6 +1394,8 @@ class Mesa(QMainWindow):
             QDesktopServices.openUrl(url)
 
     def show_character(self, item, _previous=None):
+        self.shown = item
+        self.sheet_box.setVisible(item is not None)
         if item is None:
             self.sheet.clear()
             self.edit_button.setEnabled(False)
@@ -1290,7 +1424,7 @@ class Mesa(QMainWindow):
 
     def save_sheet(self):
         """Se guarda en cada cambio, como el proyecto."""
-        item = self.chars.currentItem()
+        item = self.shown
         if item:
             try:
                 write_atomic(self.char_path(item), self.sheet_edit.toPlainText())
@@ -1353,6 +1487,7 @@ class Mesa(QMainWindow):
             self.end_combat()  # el registro se cierra en la sesión donde empezó
         self.project = None  # que vaciar las listas no guarde un proyecto vacío
         self.slides.clear()
+        self.show_character(None)
         self.chars.clear()
         self.roster.clear()
         self.scenes.clear()
@@ -1408,6 +1543,7 @@ class Mesa(QMainWindow):
 
     def closeEvent(self, event):
         self.projector.close()
+        self.board_window.close()
         super().closeEvent(event)
 
 

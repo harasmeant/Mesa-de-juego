@@ -2,7 +2,7 @@
 import tempfile
 from pathlib import Path
 
-from mesa import DEFAULT_PARAMS, TEMPLATES, Combat, Project, apply_hp, build_prompt, new_scene, relations, summary, turn_order
+from mesa import DEFAULT_PARAMS, TEMPLATES, Combat, Project, apply_hp, armor, build_prompt, new_scene, relations, summary, turn_order
 
 
 def test_prompt_follows_sliders():
@@ -74,6 +74,8 @@ def test_summary_is_the_first_line_of_the_sheet():
     assert summary('# Brenna\n\n**Clase y nivel:** Guerrera 3 (Campeona) · **Especie:** Humana') == 'Guerrera 3 (Campeona)'
     assert summary('# Corvin\n\n*El Obispo Gris · humano · villano*') == 'El Obispo Gris'
     assert summary('# Nadie\n## Notas\n') == ''
+    assert armor('**Clase de armadura:** 18 (cota de malla) · **Iniciativa:** +1') == '18'
+    assert armor('# Sin armadura') == ''
 
 
 def test_rounds_follow_the_fair_turn_tables():
