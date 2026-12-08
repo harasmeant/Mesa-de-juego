@@ -15,15 +15,15 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install PySide6==6.8.2.1 pyinstaller
       - run: python test_mesa.py
       - run: pyinstaller --noconfirm --windowed --name "Mesa de juego" --add-data "recursos:recursos" --add-data "ejemplos:ejemplos" mesa.py
       - run: Compress-Archive -Path "dist/Mesa de juego" -DestinationPath Mesa-de-juego-windows.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Mesa-de-juego-windows
           path: Mesa-de-juego-windows.zip
