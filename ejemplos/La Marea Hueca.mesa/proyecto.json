@@ -1,25 +1,6 @@
 {
   "version": 1,
-  "escenas": [
-    {
-      "image": "imagenes/Captura 2026-11-06 08.17.21.png",
-      "style": "Folk medieval",
-      "intent": "",
-      "params": {
-        "percussion": 30,
-        "winds": 30,
-        "strings": 30,
-        "brass": 30,
-        "choir": 30,
-        "ambience": 30,
-        "intensity": 50,
-        "softness": 50,
-        "tempo": 50,
-        "darkness": 50,
-        "tension": 50
-      }
-    }
-  ],
+  "escenas": [],
   "personajes": [
     "personajes/Brenna Lanzagris.md",
     "personajes/Tobin Lanzagris.md",
