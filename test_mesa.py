@@ -2,7 +2,8 @@
 import tempfile
 from pathlib import Path
 
-from mesa import DEFAULT_PARAMS, TEMPLATES, Combat, Project, apply_hp, armor, build_prompt, new_scene, relations, summary, turn_order
+from mesa import (DEFAULT_PARAMS, separate, TEMPLATES, Combat, Project, apply_hp, armor, expand, linkify, load_mods, roll,
+                  table_entries, wikilinks, build_prompt, new_scene, relations, summary, turn_order)
 
 
 def test_prompt_follows_sliders():
@@ -99,6 +100,52 @@ def test_combat_turns_and_sync():
     assert combat.current() == 'a'
 
 
+def test_roll_sums_dice_and_modifier():
+    import random
+    rolls, total = roll(3, 6, 2, random.Random(7))
+    assert len(rolls) == 3 and all(1 <= r <= 6 for r in rolls) and total == sum(rolls) + 2
+    assert {roll(1, 20)[0][0] for _ in range(2000)} == set(range(1, 21))  # salen todas las caras
+
+
+def test_wikilinks_like_prosperus():
+    text = 'Ver [[Muelle de Salmuera]] y [[Corvin Hale|el obispo]]; otra vez [[Muelle de Salmuera#Llegada]].'
+    assert wikilinks(text) == ['Muelle de Salmuera', 'Corvin Hale']
+    assert '[el obispo](nota:Corvin%20Hale)' in linkify(text)
+
+
+def test_tables_expand_references_and_dice():
+    import random
+    tables = {'Nombre': ['Ada', 'Bo'], 'PNJ': ['{Nombre} con {2d6} monedas'], 'Bucle': ['{Bucle}']}
+    rng = random.Random(1)
+    text = expand('{PNJ} y {Nada}', tables, rng)
+    name, rest = text.split(' con ')
+    assert name in ('Ada', 'Bo') and 2 <= int(rest.split()[0]) <= 12 and text.endswith('monedas y {Nada}')
+    assert expand('{Bucle}', tables, rng) == '{Bucle}'  # no se cuelga
+    assert table_entries('# T\nintro\n- uno\n-  \n- dos') == ['uno', 'dos']
+
+
+def test_mods_load_tables_and_templates():
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = Path(tmp) / 'Mi mod'
+        (mod / 'tablas').mkdir(parents=True)
+        (mod / 'plantillas').mkdir()
+        (mod / 'tablas' / 'Clima.md').write_text('# Clima\n- Niebla\n- Lluvia', encoding='utf-8')
+        (mod / 'plantillas' / 'Barco.md').write_text('# {nombre}', encoding='utf-8')
+        tables, templates, origin = load_mods([tmp, Path(tmp) / 'no-existe'])
+        assert tables == {'Clima': ['Niebla', 'Lluvia']} and origin['Clima'] == 'Mi mod'
+        assert templates['Barco'].name == 'Barco.md'
+
+
+def test_separate_pulls_overlapping_labels_apart():
+    from PySide6.QtCore import QPointF, QRectF, QSize
+    spots = {'a': QPointF(100, 100), 'b': QPointF(110, 102), 'c': QPointF(300, 300)}
+    sizes = {k: QSize(80, 24) for k in spots}
+    out = separate(spots, sizes, 'a', QRectF(0, 0, 400, 400))
+    assert out['a'] == QPointF(100, 100)  # la fija no se mueve
+    assert abs(out['b'].x() - 100) >= 80 or abs(out['b'].y() - 100) >= 24  # ya no se pisan
+    assert out['c'] == QPointF(300, 300)
+
+
 if __name__ == '__main__':
     test_prompt_follows_sliders()
     test_project_roundtrip_and_unique_imports()
@@ -109,4 +156,9 @@ if __name__ == '__main__':
     test_summary_is_the_first_line_of_the_sheet()
     test_rounds_follow_the_fair_turn_tables()
     test_combat_turns_and_sync()
+    test_roll_sums_dice_and_modifier()
+    test_wikilinks_like_prosperus()
+    test_tables_expand_references_and_dice()
+    test_mods_load_tables_and_templates()
+    test_separate_pulls_overlapping_labels_apart()
     print('ok')

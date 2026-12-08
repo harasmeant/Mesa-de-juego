@@ -5,7 +5,9 @@ parámetros de música para la IA y fichas de personaje.
 Un proyecto es una carpeta Nombre.mesa/ con proyecto.json, imagenes/ y personajes/.
 Los archivos importados se copian dentro, así el proyecto se puede mover entero."""
 import json
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -23,7 +25,8 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSlider, QSpinBox, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
+                               QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout,
+                               QWidget)
 
 # Empaquetado (PyInstaller) los recursos van en _MEIPASS y las sesiones en Documentos; si no, junto al programa.
 FROZEN = getattr(sys, 'frozen', False)
@@ -36,6 +39,10 @@ IMAGE_FILTER = 'Imágenes (' + ' '.join('*' + s for s in IMAGES) + ')'
 TEXTS = ('.md', '.txt', '.json')
 PROJECTOR_TITLE = 'Mesa de juego · proyector'
 TEMPLATES = HERE / 'recursos' / 'plantillas'  # un .md por tipo de ficha; añadir uno crea un tipo nuevo
+# Mods: carpetas con tablas/ y plantillas/ en .md. Solo datos, nunca código: compartirlos no puede hacer daño.
+# Los de serie van en recursos/mods; los del usuario (o de la comunidad), en MODS.
+BUILTIN_MODS = HERE / 'recursos' / 'mods'
+MODS = PROJECTS.parent / 'mods' if FROZEN else HERE / 'mods'
 
 # PrOSperus instalado o, si no, el del repositorio. Sin él: paleta fija y sin filigrana.
 for _path in ('/usr/lib/prosperus', str(Path.home() / 'Proyectos/PrOSperus-desktop/desktop')):
@@ -187,6 +194,64 @@ def summary(text):
     return ''
 
 
+DICE = (4, 6, 8, 10, 12, 20, 100)
+WIKILINK = re.compile(r'\[\[([^\]\n|#]+)(?:#[^\]\n|]*)?(?:\|([^\]\n]*))?\]\]')  # [[Nota]], [[Nota|texto]] (como PrOSperus)
+DICE_EXPR = re.compile(r'^(\d*)d(\d+)([+-]\d+)?$')
+
+
+def wikilinks(text):
+    """Notas a las que enlaza un texto con [[…]], sin repetir y en orden."""
+    return list(dict.fromkeys(m.group(1).strip() for m in WIKILINK.finditer(text)))
+
+
+def linkify(text):
+    """[[Nota|texto]] → enlace pulsable para el visor de Markdown (esquema nota:)."""
+    return WIKILINK.sub(lambda m: f'[{(m.group(2) or m.group(1)).strip()}](nota:{QUrl.toPercentEncoding(m.group(1).strip()).data().decode()})',
+                        text)
+
+
+def table_entries(text):
+    """Entradas de una tabla aleatoria: cada línea «- …» del .md."""
+    return [line[2:].strip() for line in text.splitlines() if line.startswith('- ') and line[2:].strip()]
+
+
+def expand(text, tables, rng=random, depth=0):
+    """Rellena {Otra tabla} con una entrada al azar de esa tabla y {2d6+1} con una tirada.
+    Lo que no se reconoce se deja como está; la profundidad corta tablas que se llaman a sí mismas."""
+    def fill(m):
+        key = m.group(1).strip()
+        dice = DICE_EXPR.match(key.replace(' ', ''))
+        if dice:
+            return str(roll(int(dice.group(1) or 1), int(dice.group(2)), int(dice.group(3) or 0), rng)[1])
+        if key in tables and tables[key] and depth < 8:
+            return expand(rng.choice(tables[key]), tables, rng, depth + 1)
+        return m.group(0)
+    return re.sub(r'\{([^{}]+)\}', fill, text)
+
+
+def load_mods(folders):
+    """Tablas y plantillas de cada carpeta de mods: ({nombre: entradas}, {nombre: ruta}, {nombre: mod}).
+    Si dos mods traen una tabla con el mismo nombre, gana el último (los del usuario van detrás de los de serie)."""
+    tables, templates, origin = {}, {}, {}
+    for folder in folders:
+        for mod in sorted(p for p in Path(folder).glob('*') if p.is_dir()) if Path(folder).is_dir() else []:
+            for path in sorted((mod / 'tablas').glob('*.md')):
+                try:
+                    tables[path.stem] = table_entries(path.read_text(encoding='utf-8'))
+                    origin[path.stem] = mod.name
+                except (OSError, UnicodeDecodeError):
+                    continue  # un mod roto no tumba la app
+            for path in sorted((mod / 'plantillas').glob('*.md')):
+                templates[path.stem] = path
+    return tables, templates, origin
+
+
+def roll(count, sides, modifier=0, rng=random):
+    """Tira count dados de sides caras y suma el modificador: (tiradas, total)."""
+    rolls = [rng.randint(1, sides) for _ in range(count)]
+    return rolls, sum(rolls) + modifier
+
+
 def armor(text):
     """Clase de armadura escrita en la ficha («**Clase de armadura:** 18 (…)» → '18'); '' si no la pone."""
     m = re.search(r'Clase de armadura:\**\s*(\d+)', text)
@@ -322,14 +387,17 @@ def apply_palette(app, c):
     for role, color in ((QPalette.ColorRole.Window, c.base), (QPalette.ColorRole.Base, c.card),
                         (QPalette.ColorRole.Button, c.card), (QPalette.ColorRole.Highlight, c.hover),
                         (QPalette.ColorRole.WindowText, c.text), (QPalette.ColorRole.Text, c.text),
-                        (QPalette.ColorRole.ButtonText, c.text)):
+                        (QPalette.ColorRole.ButtonText, c.text), (QPalette.ColorRole.Link, c.accent),
+                        (QPalette.ColorRole.LinkVisited, c.accent)):
         pal.setColor(role, QColor(color))
     app.setPalette(pal)
     app.setStyleSheet(stylesheet(c))
 
 
 class StagePainting:
-    """Imagen ajustada sobre negro. Vista previa y proyector pintan igual: lo que ves es lo que sale."""
+    """Imagen ajustada. Vista previa y proyector pintan igual: lo que ves es lo que sale.
+    El proyector rellena de negro lo que no cubre la imagen; la vista previa lo deja ver el fondo de la app."""
+    letterbox = True
 
     def __init__(self):
         super().__init__()
@@ -342,7 +410,8 @@ class StagePainting:
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        if self.letterbox:
+            painter.fillRect(self.rect(), Qt.GlobalColor.black)
         if not self.pixmap.isNull():
             size = self.pixmap.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
             target = QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
@@ -351,7 +420,19 @@ class StagePainting:
 
 
 class Stage(StagePainting, QWidget):
-    pass
+    """Vista previa: solo tan alta como pide la imagen a su ancho (sin barras negras); lo que sobra, para notas y dados."""
+    letterbox = False
+
+    def show_image(self, path):
+        super().show_image(path)
+        self.fit()
+
+    def resizeEvent(self, event):
+        self.fit()
+
+    def fit(self):
+        if not self.pixmap.isNull():
+            self.setMaximumHeight(max(180, round(self.width() * self.pixmap.height() / self.pixmap.width())))
 
 
 class Projector(StagePainting, QOpenGLWidget):
@@ -771,18 +852,93 @@ class MiniCard(QWidget):
         self.extra.setVisible(bool(extra))
 
 
-class BoardWindow(QMainWindow):
-    """Segunda ventana (F6): reparto, mapa de personajes y combate, a pantalla completa en la del máster."""
+def separate(spots, sizes, fixed, bounds, rounds=60):
+    """Aparta las etiquetas que se pisan, por el eje en que menos se solapan; fixed no se mueve
+    y nadie sale de bounds. Devuelve los centros nuevos."""
+    spots = dict(spots)
+    for _ in range(rounds):
+        moved = False
+        names = list(spots)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                d = spots[b] - spots[a]
+                ox = (sizes[a].width() + sizes[b].width()) / 2 - abs(d.x())
+                oy = (sizes[a].height() + sizes[b].height()) / 2 - abs(d.y())
+                if ox <= 0 or oy <= 0:
+                    continue
+                push = QPointF(math.copysign(ox / 2 + 1, d.x() or 1), 0) if ox < oy else \
+                    QPointF(0, math.copysign(oy / 2 + 1, d.y() or 1))
+                share = 2 if fixed in (a, b) else 1  # si uno está fijo, el otro se mueve el doble
+                if a != fixed:
+                    spots[a] -= push * share
+                if b != fixed:
+                    spots[b] += push * share
+                moved = True
+        for name, p in spots.items():
+            w, h = sizes[name].width() / 2, sizes[name].height() / 2
+            spots[name] = QPointF(min(max(p.x(), bounds.left() + w), bounds.right() - w),
+                                  min(max(p.y(), bounds.top() + h), bounds.bottom() - h))
+        if not moved:
+            break
+    return spots
 
-    def __init__(self, colors, traits, backdrop):
+
+class NoteMap(QWidget):
+    """Mapa de notas a lo PrOSperus: cada nota (y cada personaje al que enlazan) es una etiqueta,
+    y sus [[enlaces]] se dibujan con las ramas. Un clic abre la nota."""
+
+    def __init__(self, colors, traits, on_open):
         super().__init__()
-        self.colors, self.backdrop, self.backdrop_cache = colors, backdrop, None
-        self.setWindowTitle('Mesa de personajes · Mesa de juego')
-        attach_frame(self, lambda: self.colors, lambda: traits)
-        self.setContentsMargins(24, 22, 24, 24)
+        self.colors, self.traits, self.on_open = colors, traits, on_open
+        self.nodes, self.edges, self.people, self.current, self.boxes = [], [], set(), None, {}
+
+    def set_graph(self, nodes, edges, people, current):
+        self.nodes, self.edges, self.people, self.current = nodes, edges, people, current
+        self.update()
+
+    def positions(self):
+        """La nota abierta en el centro; las demás en una elipse alrededor."""
+        c = QPointF(self.width() / 2, self.height() / 2)
+        rest = [n for n in self.nodes if n != self.current]
+        rx, ry = self.width() / 2 - 90, self.height() / 2 - 26
+        spots = {self.current: c} if self.current in self.nodes else {}
+        step = 2 * math.pi / max(len(rest), 1)
+        offset = step / 4 if len(rest) % 4 == 2 else step / 2  # ninguna a la altura del centro: lo taparía
+        for k, name in enumerate(rest):
+            angle = -math.pi / 2 + offset + step * k
+            spots[name] = c + QPointF(math.cos(angle) * rx, math.sin(angle) * ry)
+        sizes = {name: self.fontMetrics().boundingRect(name).size() + QSize(30, 18) for name in spots}
+        return separate(spots, sizes, self.current, QRectF(self.rect()))
 
     def paintEvent(self, event):
-        paint_backdrop(self)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        spots = self.positions()
+        color = QColor(self.colors.accent)
+        color.setAlpha(190)
+        for k, (a, b) in enumerate(self.edges):
+            if a in spots and b in spots:
+                branch(painter, spots[a], spots[b], 2.6, 1.1, color, k, 1, .2, self.traits, QRectF(self.rect()))
+        self.boxes = {}
+        for name, centre in spots.items():
+            box = painter.fontMetrics().boundingRect(name).adjusted(-9, -5, 9, 5)
+            box.moveCenter(centre.toPoint())
+            painter.setPen(QPen(QColor(self.colors.text if name == self.current else self.colors.accent),
+                                2 if name == self.current else 1))
+            painter.setBrush(QColor(self.colors.hover if name in self.people else self.colors.panel))
+            painter.drawRoundedRect(box, 8, 8)
+            painter.setPen(QColor(self.colors.text))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name)
+            self.boxes[name] = box
+        if not self.nodes:
+            painter.setPen(QColor(self.colors.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, 'Enlaza notas con [[Nombre]] y aparecerán aquí.')
+
+    def mousePressEvent(self, event):
+        for name, box in self.boxes.items():
+            if box.contains(event.position().toPoint()):
+                self.on_open(name)
+                return
 
 
 class Mesa(QMainWindow):
@@ -802,8 +958,9 @@ class Mesa(QMainWindow):
         self.scenes_dock = self.build_scenes()
         self.music_dock = self.build_music()
         self.chars_dock = self.build_characters()
+        self.chars_dock.setMinimumWidth(340)
         self.subtitles, self.armors, self.popup = {}, {}, None
-        self.build_board_window()
+        self.build_board_page()
         self.build_menus()
         self.resizeDocks([self.scenes_dock, self.chars_dock], [300, 430], Qt.Orientation.Horizontal)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
@@ -827,9 +984,10 @@ class Mesa(QMainWindow):
         return dock, content
 
     def build_center(self):
+        """Dos caras en la misma ventana: el mapa (vista previa, notas y dados) y la mesa de personajes (F6)."""
         center = QWidget()
         lay = QVBoxLayout(center)
-        lay.addWidget(self.preview, 1)
+        lay.addWidget(self.preview, 3)
         self.counter = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.counter)
         row = QHBoxLayout()
@@ -848,7 +1006,217 @@ class Mesa(QMainWindow):
         row.addWidget(self.board_button)
         row.addStretch()
         lay.addLayout(row)
-        self.setCentralWidget(center)
+        tools = QHBoxLayout()
+        tools.addWidget(self.build_notes(), 1)
+        tools.addWidget(self.build_tables())
+        tools.addWidget(self.build_dice())
+        lay.addLayout(tools, 1)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(center)
+        self.setCentralWidget(self.stack)
+
+    def build_dice(self):
+        box, lay = panel()
+        box.setFixedWidth(320)
+        lay.addWidget(QLabel('<b>Dados</b>'))
+        row = QHBoxLayout()
+        self.dice_count = QSpinBox(minimum=1, maximum=20, suffix=' dados', focusPolicy=Qt.FocusPolicy.ClickFocus)
+        self.dice_mod = QSpinBox(minimum=-20, maximum=20, prefix='mod ', focusPolicy=Qt.FocusPolicy.ClickFocus)
+        row.addWidget(self.dice_count)
+        row.addWidget(self.dice_mod)
+        lay.addLayout(row)
+        grid = QGridLayout()
+        for k, sides in enumerate(DICE):
+            button = QPushButton(f'd{sides}', focusPolicy=Qt.FocusPolicy.NoFocus)  # ←/→ siguen pasando escena
+            button.clicked.connect(lambda _=False, n=sides: self.roll_dice(n))
+            grid.addWidget(button, k // 4, k % 4)
+        lay.addLayout(grid)
+        self.dice_result = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        self.dice_result.setStyleSheet('font-size: 30px; font-weight: bold;')
+        self.dice_detail = QLabel(alignment=Qt.AlignmentFlag.AlignCenter, objectName='muted', wordWrap=True)
+        self.dice_history = QListWidget()
+        for widget in (self.dice_result, self.dice_detail, self.dice_history):
+            lay.addWidget(widget)
+        return box
+
+    def roll_dice(self, sides):
+        count, mod = self.dice_count.value(), self.dice_mod.value()
+        rolls, total = roll(count, sides, mod)
+        name = f"{count}d{sides}{f'{mod:+d}' if mod else ''}"
+        special = ' · ¡crítico!' if (count, sides, rolls[0]) == (1, 20, 20) else \
+            ' · pifia' if (count, sides, rolls[0]) == (1, 20, 1) else ''
+        detail = ' + '.join(map(str, rolls)) + (f' {mod:+d}' if mod else '')
+        self.dice_result.setText(str(total))
+        self.dice_detail.setText(f'{name}: {detail}{special}')
+        self.dice_history.insertItem(0, f'{name} → {total}{special}')
+        if self.combat:
+            self.log(f'Tirada {name}: {detail} = {total}{special}')
+
+    # ---------- notas (a lo PrOSperus: .md enlazados con [[…]]) ----------
+
+    def build_notes(self):
+        box, lay = panel()
+        self.notes_box = box
+        top = QHBoxLayout()
+        top.addWidget(QLabel('<b>Notas</b>'))
+        self.note_pick = QComboBox()
+        self.note_pick.currentTextChanged.connect(lambda _: self.show_note())
+        top.addWidget(self.note_pick, 1)
+        self.note_buttons = {}
+        for key, text, checkable in (('new', 'Nueva…', False), ('edit', 'Editar', True), ('map', 'Mapa', True)):
+            button = QPushButton(text, checkable=checkable)
+            (button.toggled if checkable else button.clicked).connect(
+                self.new_note if key == 'new' else lambda _=False: self.show_note())
+            self.note_buttons[key] = button
+            top.addWidget(button)
+        lay.addLayout(top)
+        self.note_view = QTextBrowser(openLinks=False)
+        self.note_view.anchorClicked.connect(self.follow_link)
+        self.note_editor = QPlainTextEdit(placeholderText='Escribe; [[Otra nota]] o [[Corvin Hale]] crea un enlace.')
+        self.note_editor.textChanged.connect(self.save_note)
+        self.note_map = NoteMap(self.colors, self.traits, self.open_link_name)
+        self.note_pages = QStackedWidget()
+        for page in (self.note_view, self.note_editor, self.note_map):
+            self.note_pages.addWidget(page)
+        lay.addWidget(self.note_pages)
+        box.setEnabled(False)  # hasta que haya sesión
+        return box
+
+    def notes_dir(self):
+        return self.project.path('notas')
+
+    def note_path(self, name):
+        return self.notes_dir() / f"{name.replace('/', '-')}.md"
+
+    def refresh_note_list(self, select=None):
+        names = sorted(p.stem for p in self.notes_dir().glob('*.md')) if self.notes_dir().is_dir() else []
+        select = select or self.note_pick.currentText()
+        self.note_pick.blockSignals(True)
+        self.note_pick.clear()
+        self.note_pick.addItems(names)
+        self.note_pick.setCurrentText(select if select in names else (names[0] if names else ''))
+        self.note_pick.blockSignals(False)
+        self.show_note()
+
+    def show_note(self):
+        name = self.note_pick.currentText()
+        if self.note_buttons['map'].isChecked():
+            self.refresh_note_map()
+            self.note_pages.setCurrentWidget(self.note_map)
+            return
+        text = self.note_path(name).read_text(encoding='utf-8') if name and self.note_path(name).is_file() else ''
+        if self.note_buttons['edit'].isChecked() and name:
+            self.note_editor.blockSignals(True)  # cargar no es escribir
+            self.note_editor.setPlainText(text)
+            self.note_editor.blockSignals(False)
+            self.note_pages.setCurrentWidget(self.note_editor)
+        else:
+            self.note_view.setMarkdown(linkify(text) if name else 'Sin notas todavía: pulsa «Nueva…».')
+            self.note_pages.setCurrentWidget(self.note_view)
+
+    def save_note(self):
+        name = self.note_pick.currentText()
+        if self.project and name:
+            try:
+                write_atomic(self.note_path(name), self.note_editor.toPlainText())
+            except OSError as error:
+                self.statusBar().showMessage(f'No se pudo guardar la nota: {error}')
+
+    def new_note(self):
+        name, ok = QInputDialog.getText(self, 'Nueva nota', 'Título de la nota:')
+        if ok and name.strip():
+            self.open_note(name.strip())
+            self.note_buttons['edit'].setChecked(True)
+
+    def open_note(self, name):
+        """Abre la nota; si aún no existe la crea (como en PrOSperus: enlazar es crear)."""
+        path = self.note_path(name)
+        if not path.is_file():
+            try:
+                self.notes_dir().mkdir(exist_ok=True)
+                path.write_text(f'# {name}\n\n', encoding='utf-8')
+            except OSError as error:
+                self.statusBar().showMessage(f'No se pudo crear la nota: {error}')
+                return
+        if self.board_mode():
+            self.toggle_board()
+        self.note_buttons['map'].setChecked(False)
+        self.refresh_note_list(select=path.stem)
+
+    def open_link_name(self, name):
+        """[[Nombre]]: si es un personaje, su ficha; si no, la nota."""
+        rel = f'personajes/{name}.md'
+        if self.project and rel in self.project.characters:
+            self.open_character(rel)
+        else:
+            self.open_note(name)
+
+    def refresh_note_map(self):
+        notes = {p.stem: p.read_text(encoding='utf-8') for p in self.notes_dir().glob('*.md')} \
+            if self.notes_dir().is_dir() else {}
+        edges = [(name, target) for name, text in notes.items() for target in wikilinks(text) if target != name]
+        nodes = list(dict.fromkeys(list(notes) + [t for _, t in edges]))
+        people = {Path(rel).stem for rel in self.project.characters}
+        self.note_map.set_graph(nodes, edges, people, self.note_pick.currentText())
+
+    # ---------- tablas aleatorias (mods) ----------
+
+    def build_tables(self):
+        box, lay = panel()
+        box.setFixedWidth(280)
+        top = QHBoxLayout()
+        top.addWidget(QLabel('<b>Tablas</b>'))
+        top.addStretch()
+        for text, tip, slot in (('↻', 'Recargar mods', self.reload_mods), ('Mods…', 'Abrir la carpeta de mods', self.open_mods)):
+            button = QPushButton(text, toolTip=tip, focusPolicy=Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(slot)
+            top.addWidget(button)
+        lay.addLayout(top)
+        self.table_list = QListWidget()
+        self.table_list.itemClicked.connect(lambda item: self.roll_table(item.text()))
+        lay.addWidget(self.table_list, 1)
+        self.table_result = QLabel(wordWrap=True, textInteractionFlags=Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.table_result)
+        to_note = QPushButton('→ A la nota', focusPolicy=Qt.FocusPolicy.NoFocus)
+        to_note.clicked.connect(self.result_to_note)
+        lay.addWidget(to_note)
+        self.reload_mods()
+        return box
+
+    def reload_mods(self):
+        self.tables, self.mod_templates, origin = load_mods([BUILTIN_MODS, MODS])
+        self.table_list.clear()
+        for name in sorted(self.tables):
+            item = QListWidgetItem(name)
+            item.setToolTip(f'Mod: {origin[name]}')
+            self.table_list.addItem(item)
+
+    def open_mods(self):
+        try:
+            MODS.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.statusBar().showMessage(f'No se pudo crear la carpeta de mods: {error}')
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(MODS)))
+
+    def roll_table(self, name):
+        entries = self.tables.get(name)
+        if entries:
+            self.table_result.setText(expand(random.choice(entries), self.tables))
+
+    def result_to_note(self):
+        """Añade el último resultado al final de la nota abierta (o a «Notas de la sesión»)."""
+        text = self.table_result.text()
+        if not (self.project and text):
+            return
+        name = self.note_pick.currentText() or 'Notas de la sesión'
+        self.open_note(name)
+        path = self.note_path(name)
+        try:
+            write_atomic(path, path.read_text(encoding='utf-8').rstrip('\n') + f'\n- {text}\n')
+        except OSError as error:
+            self.statusBar().showMessage(f'No se pudo guardar la nota: {error}')
+        self.show_note()
 
     def build_scenes(self):
         dock, w = self.dock('Escenas', Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -904,6 +1272,8 @@ class Mesa(QMainWindow):
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.prompt.toPlainText()))
         grid.addWidget(copy, row + 3, 0, 1, 4)
         self.tabifyDockWidget(self.scenes_dock, dock)  # Escenas o Música, en pestañas
+        for d in (self.scenes_dock, dock):
+            d.setMinimumWidth(280)  # que no se aplasten al cambiar el tamaño de la ventana
         self.scenes_dock.raise_()
         return dock
 
@@ -955,10 +1325,9 @@ class Mesa(QMainWindow):
         else:
             self.show_character(item)
 
-    def build_board_window(self):
-        """Reparto | mapa de personajes con iniciativa y turnos | registro del combate."""
-        self.board_window = BoardWindow(self.colors, self.traits, self.backdrop)
-        QShortcut(QKeySequence('Esc'), self.board_window, activated=self.toggle_board)
+    def build_board_page(self):
+        """Segunda cara de la ventana: reparto | mapa de personajes con iniciativa y turnos | registro del combate."""
+        QShortcut(QKeySequence('Esc'), self, activated=lambda: self.board_mode() and self.toggle_board())
         center = QWidget()
         row = QHBoxLayout(center)
         roster, lay = panel()
@@ -974,19 +1343,25 @@ class Mesa(QMainWindow):
         row.addWidget(roster)
         row.addWidget(board, 1)
         row.addWidget(self.log_panel)
-        self.board_window.setCentralWidget(center)
+        self.stack.addWidget(center)
+        self.saved_docks = []
         self.update_combat_controls()
 
+    def board_mode(self):
+        return self.stack.currentIndex() == 1
+
     def toggle_board(self):
-        """Abre o cierra la mesa de personajes, a pantalla completa en la pantalla de esta ventana."""
-        if self.board_window.isVisible():
-            self.board_window.hide()
-            self.activateWindow()
-            return
-        screen = self.screen()
-        self.board_window.setScreen(screen)
-        self.board_window.setGeometry(screen.geometry())
-        self.board_window.showFullScreen()
+        """Cambia la forma de la ventana: mapa (escenas, música, fichas) ⇄ mesa de personajes."""
+        docks = (self.scenes_dock, self.music_dock, self.chars_dock)
+        if self.board_mode():
+            self.stack.setCurrentIndex(0)
+            for dock in self.saved_docks:
+                dock.show()
+        else:
+            self.saved_docks = [dock for dock in docks if dock.isVisible()]
+            for dock in docks:
+                dock.hide()
+            self.stack.setCurrentIndex(1)
 
     def build_board(self, lay):
         self.board = Board(self.colors, self.traits)
@@ -1001,6 +1376,9 @@ class Mesa(QMainWindow):
         self.attack_tool.setToolTip('Arrastra desde cualquier punto hasta la tarjeta del objetivo')
         self.attack_tool.toggled.connect(self.board.set_attacking)
         row = QHBoxLayout()
+        back = QPushButton('◀ Volver al mapa (F6)')
+        back.clicked.connect(self.toggle_board)
+        row.addWidget(back)
         row.addWidget(self.initiative)
         self.combat_buttons = {}
         for key, text, slot in (('start', 'Iniciar combate', self.start_combat), ('defend', 'Defender', self.defend),
@@ -1049,6 +1427,9 @@ class Mesa(QMainWindow):
         action(files, 'Importar imágenes…', self.import_images, 'Ctrl+I')
         action(files, 'Nueva ficha de personaje…', self.create_character)
         action(files, 'Importar ficha de personaje…', self.import_characters)
+        files.addSeparator()
+        action(files, 'Abrir carpeta de mods…', self.open_mods)
+        action(files, 'Recargar mods', self.reload_mods)
         files.addSeparator()
         action(files, 'Salir', self.close, 'Ctrl+Q')
         edit = bar.addMenu('&Editar')
@@ -1353,7 +1734,7 @@ class Mesa(QMainWindow):
         self.refresh_roster()
 
     def open_character(self, rel):
-        if self.board_window.isVisible():
+        if self.board_mode():
             self.show_sheet_popup(rel)
             return
         for i in range(self.chars.count()):
@@ -1366,7 +1747,7 @@ class Mesa(QMainWindow):
     def show_sheet_popup(self, rel):
         """Ficha entera encima de la mesa de personajes, sin salir de ella."""
         if self.popup is None:
-            self.popup = QDialog(self.board_window)
+            self.popup = QDialog(self)
             self.popup.resize(640, 820)
             self.popup_view = QTextBrowser(openLinks=False)
             self.popup_view.anchorClicked.connect(self.follow_link)
@@ -1376,9 +1757,9 @@ class Mesa(QMainWindow):
         try:
             text = path.read_text(encoding='utf-8') if path.suffix.lower() in TEXTS else None
             if text is None:
-                self.popup_view.setPlainText('Esta ficha se abre desde la ventana principal (F6 para volver).')
+                self.popup_view.setPlainText('Esta ficha se abre desde el mapa (F6 para volver).')
             elif path.suffix.lower() == '.md':
-                self.popup_view.setMarkdown(text)
+                self.popup_view.setMarkdown(linkify(text))
             else:
                 self.popup_view.setPlainText(text)
         except (OSError, UnicodeDecodeError) as error:
@@ -1387,6 +1768,9 @@ class Mesa(QMainWindow):
         self.popup.raise_()
 
     def follow_link(self, url):
+        if url.scheme() == 'nota':
+            self.open_link_name(unquote(url.path()))
+            return
         rel = f'personajes/{url.fileName()}'
         if self.project and rel in self.project.characters:
             self.open_character(rel)
@@ -1412,7 +1796,7 @@ class Mesa(QMainWindow):
                 self.sheet_edit.setPlainText(path.read_text(encoding='utf-8'))
                 self.sheet_edit.blockSignals(False)
             elif suffix == '.md':
-                self.sheet.setMarkdown(path.read_text(encoding='utf-8'))
+                self.sheet.setMarkdown(linkify(path.read_text(encoding='utf-8')))
             elif suffix in TEXTS:
                 self.sheet.setPlainText(path.read_text(encoding='utf-8'))
             elif suffix in IMAGES:
@@ -1433,11 +1817,11 @@ class Mesa(QMainWindow):
                 self.statusBar().showMessage(f'No se pudo guardar la ficha: {error}')
 
     def create_character(self):
-        templates = sorted(TEMPLATES.glob('*.md'))
+        templates = {t.stem: t for t in TEMPLATES.glob('*.md')} | self.mod_templates
         if not templates:
             QMessageBox.warning(self, 'Nueva ficha', f'No hay plantillas en {TEMPLATES}.')
             return
-        kind, ok = QInputDialog.getItem(self, 'Nueva ficha', 'Tipo de ficha:', [t.stem for t in templates], 0, False)
+        kind, ok = QInputDialog.getItem(self, 'Nueva ficha', 'Tipo de ficha:', sorted(templates), 0, False)
         if not ok:
             return
         name, ok = QInputDialog.getText(self, 'Nueva ficha', 'Nombre del personaje:')
@@ -1445,7 +1829,7 @@ class Mesa(QMainWindow):
         if not ok or not name or (not self.project and not self.new_project()):
             return
         try:
-            self.add_character(self.project.new_character(TEMPLATES / f'{kind}.md', name))
+            self.add_character(self.project.new_character(templates[kind], name))
         except OSError as error:
             QMessageBox.warning(self, 'Nueva ficha', f'No se pudo crear: {error}')
             return
@@ -1497,6 +1881,15 @@ class Mesa(QMainWindow):
         for rel in project.characters:
             self.add_character(rel)
         self.setWindowTitle(f'{project.folder.stem} · Mesa de juego')
+        old = project.path('notas.md')
+        if old.is_file() and not self.notes_dir().exists():  # de la versión con una sola nota
+            try:
+                self.notes_dir().mkdir()
+                old.rename(self.note_path('Notas de la sesión'))
+            except OSError:
+                pass
+        self.notes_box.setEnabled(True)
+        self.refresh_note_list()
         self.rebuild_board()
         QSettings('mesa-de-juego', 'mesa').setValue('ultimo', str(project.folder.resolve()))  # se reabre al arrancar
         self.slides.setCurrentRow(0 if project.scenes else -1)
@@ -1543,7 +1936,6 @@ class Mesa(QMainWindow):
 
     def closeEvent(self, event):
         self.projector.close()
-        self.board_window.close()
         super().closeEvent(event)
 
 

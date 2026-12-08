@@ -12,11 +12,21 @@ python3 test_mesa.py                    # pruebas
 - Cada sesión es una carpeta `proyectos/Nombre.mesa/` (`proyecto.json`, `imagenes/`, `personajes/`). Se guarda sola.
 - Personajes: «Nueva ficha…» crea una desde una plantilla de `recursos/plantillas/` (jugador 5e, PNJ o monstruo, libre) y «Editar» la cambia en la propia app. Para un tipo de ficha propio, añade otro `.md` a esa carpeta; `{nombre}` se sustituye por el nombre.
 - Ventana principal: a la izquierda Escenas y Música (pestañas), en el centro lo que sale en el proyector y a la derecha los personajes en ficha reducida (vida, CA, estados); un clic despliega la ficha entera debajo, con «Editar», y otro la pliega.
+- Notas (bajo la vista previa): a lo PrOSperus, cada nota es un `.md` en `notas/` de la sesión. `[[Otra nota]]` enlaza (si no existe, se crea al pulsarla) y `[[Corvin Hale]]` abre la ficha de ese personaje. «Mapa» dibuja las notas y sus enlaces con las ramas. Al lado, Dados (d4–d100, cantidad y modificador) y Tablas aleatorias.
 - Mesa de personajes (F6 o el botón del centro): ventana a pantalla completa en la pantalla del máster; Esc o F6 para volver. A la izquierda el Reparto (la casilla decide quién sale en el mapa); a la derecha el mapa con PG, temporales y estados en vivo (se guardan en `proyecto.json`; en la caja de PG, `-5` es daño y `3` curación). Las tarjetas se arrastran. «Iniciativa» saca un escudo en cada tarjeta para escribirla. Las relaciones salen de los enlaces de cada ficha (`- Hermana de [Tobin](<Tobin Lanzagris.md>)`) y se dibujan con las ramas de PrOSperus. Pulsar un nombre abre su ficha encima.
 - Combate: con la iniciativa de todos puesta sale «Iniciar combate». El que tiene el turno se ve más grande y con halo. Herramientas: ⚔ Atacar (arrastra hasta el objetivo; pide el daño y lo resta), Defender (hasta su siguiente turno) y ✎ Describir acción. Todo queda en la columna Combate de la mesa de personajes y en `combates/` dentro de la sesión.
 - Orden de turnos justo: tablas de reparto justo de Stand-up Maths para 2 a 24 personas (`recursos/turnos-justos.json`; con 2 es ABBA BAAB). A = la iniciativa más alta; cada fila son dos rondas. Con más de 24 se alterna ronda a ronda.
 - F5 proyecta en la pantalla elegida; ←/→ o AvPág/RePág pasan escena (sirve un mando de presentaciones).
 - Con PrOSperus en marcha usa su paleta, su filigrana y su fondo; si no, los suyos copiados en `recursos/` (`tema.json`, `fondo.jpg`, ramas en `ramas.py` y marco en `marco.py`).
+
+## Mods (tablas y plantillas de la comunidad)
+
+Un mod es una carpeta con `tablas/` y/o `plantillas/`, todo en `.md`: solo datos, nunca código, así que instalar uno compartido no puede hacer daño. Para instalarlo, cópialo en la carpeta de mods (Archivo → Abrir carpeta de mods; en Windows, `Documentos/Mesa de juego/mods`) y pulsa ↻.
+
+- **Tabla**: cada línea `- …` es una entrada. `{Otra tabla}` mete una entrada al azar de esa tabla y `{2d6+1}` una tirada. Ejemplo: `- {Nombre} {Apellido}, {Oficio}; {Rasgo}.`
+- **Plantilla de ficha**: como las de `recursos/plantillas/`; `{nombre}` se cambia por el nombre del personaje.
+
+El mod de serie está en `recursos/mods/Básico/` (nombres, PNJ al vuelo, rumores, botín, clima, tabernas): cópialo y cámbialo para empezar el tuyo.
 
 ## Windows
 
