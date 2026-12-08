@@ -165,6 +165,20 @@ def test_network_paths_and_lines():
             pass
 
 
+def test_resources_follow_the_sheet_and_rests():
+    from mesa import DEFAULT_STATE, rest, resources, sync_resources
+    sheet = '## Recursos\n- Maná: 12/12 (largo)\n- **Ki:** 3/3 (corto)\n- Inspiración: 0/1\n- Nota sin números\n'
+    assert resources(sheet) == {'Maná': (12, 12, 'largo'), 'Ki': (3, 3, 'corto'), 'Inspiración': (0, 1, '')}
+    state = dict(DEFAULT_STATE, recursos={'Maná': [4, 12], 'Ki': [9, 9], 'Viejo': [1, 1]}, pg=2, pg_max=20)
+    sync_resources(state, sheet)
+    assert state['recursos'] == {'Maná': [4, 12], 'Ki': [3, 3], 'Inspiración': [0, 1]}  # nunca sobre el máximo
+    state['recursos']['Ki'][0] = 0
+    rest(state, sheet, 'corto')
+    assert state['recursos']['Ki'] == [3, 3] and state['recursos']['Maná'] == [4, 12] and state['pg'] == 2
+    rest(state, sheet, 'largo')
+    assert state['recursos'] == {'Maná': [12, 12], 'Ki': [3, 3], 'Inspiración': [1, 1]} and state['pg'] == 20
+
+
 def test_player_mirror_follows_master():
     """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
@@ -179,13 +193,20 @@ def test_player_mirror_follows_master():
         project = Project.create(Path(tmp) / 'master' / 'Sesion.mesa')
         image = project.import_file(source, 'imagenes')
         project.characters = ['personajes/Elfa.md', 'personajes/Orco.md']
-        project.char_state('personajes/Elfa.md')['mesa'] = True
-        project.players = {'Ana': cifra('secreto')}
+        for name in ('Elfa', 'Orco'):
+            project.path(f'personajes/{name}.md').write_text(f'# {name}\n', encoding='utf-8')
+        project.char_state('personajes/Elfa.md').update(mesa=True, jugador='Ana')
+        project.char_state('personajes/Orco.md')['ven'] = ['Luis']  # la ficha del orco solo la ve Luis
+        (project.folder / 'notas').mkdir()
+        for name in ('Pista', 'Secreto'):
+            project.path(f'notas/{name}.md').write_text(name, encoding='utf-8')
+        project.note_view = {'Pista': ['*'], 'Secreto': ['Luis']}
+        project.players = {'Ana': cifra('secreto'), 'Luis': cifra('otro')}
         project.master_key = cifra('dm')
         project.save()
-        server, seen, notes = Servidor(lambda t: None), [], []
+        server, seen, notes, asked = Servidor(lambda t: None, lambda *a: asked.append(a)), [], [], []
         assert server.escuchar(0)
-        server.publicar(project.folder, vista(project, image, None, False), project.players)
+        server.publicar(project.folder, lambda u: vista(project, image, None, False, u), project.players)
 
         def wait(check):
             loop = QEventLoop()
@@ -205,16 +226,23 @@ def test_player_mirror_follows_master():
         mirror, v = seen[-1]
         assert mirror.name == 'Sesion.mesa' and (mirror / image).read_bytes() == source.read_bytes()
         assert v['personajes'] == ['personajes/Elfa.md'] and server.nombres() == ['Ana']  # el orco no está en la mesa
-        assert Project(mirror).characters == ['personajes/Elfa.md']
+        assert Project(mirror).characters == ['personajes/Elfa.md'] and v['mio'] == 'personajes/Elfa.md'
+        assert set(manifiesto(mirror)) == {image, 'personajes/Elfa.md', 'notas/Pista.md'}  # ni el orco ni el secreto
+        (mirror / 'mis-notas').mkdir()
+        (mirror / 'mis-notas' / 'Mía.md').write_text('solo mía', encoding='utf-8')
+        client.pide({'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
+        assert wait(lambda: asked) and asked[0] == ('Ana', {'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
         project.char_state('personajes/Elfa.md')['pg'] = 3  # cambio en vivo
-        server.publicar(project.folder, vista(project, image, 'personajes/Elfa.md', True), project.players)
+        project.note_view['Pista'] = []  # el máster deja de enseñarla
+        server.publicar(project.folder, lambda u: vista(project, image, 'personajes/Elfa.md', True, u), project.players)
         assert wait(lambda: seen[-1][1]['estado']['personajes/Elfa.md']['pg'] == 3)
         assert seen[-1][1]['turno'] == 'personajes/Elfa.md'
-        assert manifiesto(mirror) == {image: manifiesto(project.folder)[image]} and not old.exists()
+        assert not old.exists() and not (mirror / 'notas' / 'Pista.md').exists()
+        assert (mirror / 'mis-notas' / 'Mía.md').exists()  # lo suyo no se toca
         text = (mirror / 'proyecto.json').read_text(encoding='utf-8')
-        assert 'jugadores' not in text and 'master' not in text and 'Orco' not in text  # nada del máster
+        assert 'jugadores' not in text and 'Luis' not in text and 'Orco' not in text  # nada del máster
         assert comprueba('dm', Project(project.folder).master_key) and not comprueba('dm', cifra('otra'))
-        server.publicar(project.folder, vista(project, image, None, True), {})  # el máster le quita la cuenta
+        server.publicar(project.folder, lambda u: vista(project, image, None, True, u), {})  # el máster le quita la cuenta
         assert wait(lambda: any('Ya no tienes cuenta' in n for n in notes))
         server.cerrar()
         app.processEvents()
@@ -236,5 +264,6 @@ if __name__ == '__main__':
     test_mods_load_tables_and_templates()
     test_separate_pulls_overlapping_labels_apart()
     test_network_paths_and_lines()
+    test_resources_follow_the_sheet_and_rests()
     test_player_mirror_follows_master()
     print('ok')

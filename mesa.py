@@ -106,7 +106,10 @@ def build_prompt(scene):
 
 
 # Estado en vivo de cada ficha (en proyecto.json, no en la ficha: la ficha es el personaje, esto es la partida).
-DEFAULT_STATE = {'mesa': False, 'pg': 10, 'pg_max': 10, 'temp': 0, 'estados': []}
+# jugador: usuario que lo lleva (ve siempre su ficha); ven: usuarios que ven la ficha entera ('*' = todos);
+# recursos: {nombre: [quedan, máximo]} sacados de la ficha (maná, ki, dados de golpe…).
+DEFAULT_STATE = {'mesa': False, 'pg': 10, 'pg_max': 10, 'temp': 0, 'estados': [], 'jugador': '', 'ven': [],
+                 'recursos': {}}
 CONDITIONS = ['Agarrado', 'Apresado', 'Asustado', 'Aturdido', 'Cegado', 'Derribado', 'Ensordecido', 'Envenenado',
               'Hechizado', 'Incapacitado', 'Inconsciente', 'Invisible', 'Paralizado', 'Petrificado', 'Agotamiento',
               'Concentración', 'Inspiración']
@@ -274,6 +277,32 @@ def roll(count, sides, modifier=0, rng=random):
     return rolls, sum(rolls) + modifier
 
 
+RESOURCE = re.compile(r'^\s*[-*]\s*\**([^:*\n]+?)\**:\**\s*(\d+)\s*/\s*(\d+)\s*(?:\((corto|largo)\))?', re.M)
+
+
+def resources(text):
+    """Recursos de la ficha: líneas «- Maná: 12/12 (largo)». {nombre: (quedan al empezar, máximo, descanso)};
+    el descanso ('corto', 'largo' o '') dice cuál lo recupera (el largo recupera todo)."""
+    return {m[1].strip(): (min(int(m[2]), int(m[3])), int(m[3]), m[4] or '') for m in RESOURCE.finditer(text)}
+
+
+def sync_resources(state, text):
+    """Los recursos del estado siguen a la ficha: nuevos con su valor inicial, quitados fuera, nunca sobre el máximo."""
+    old = state.get('recursos', {})
+    state['recursos'] = {name: [min(old[name][0], top) if name in old else start, top]
+                         for name, (start, top, _) in resources(text).items()}
+
+
+def rest(state, text, kind):
+    """Descanso corto o largo: rellena los recursos que recupera; el largo, todos y además los PG."""
+    sync_resources(state, text)
+    for name, (_, top, recovers) in resources(text).items():
+        if kind == 'largo' or recovers == 'corto':
+            state['recursos'][name][0] = top
+    if kind == 'largo':
+        state['pg'] = state['pg_max']
+
+
 def armor(text):
     """Clase de armadura escrita en la ficha («**Clase de armadura:** 18 (…)» → '18'); '' si no la pone."""
     m = re.search(r'Clase de armadura:\**\s*(\d+)', text)
@@ -302,12 +331,13 @@ class Project:
         # Cuentas de los jugadores {usuario: contraseña cifrada} y la del máster (cifrada; '' = sin contraseña).
         # Al espejo de un jugador nunca llegan: solo ve lo que el máster deja ver.
         self.players = dict(data.get('jugadores', {}))
+        self.note_view = dict(data.get('notas_ven', {}))  # {nota: usuarios que la ven ('*' = todos)}
         self.master_key = data.get('master', '')
 
     def char_state(self, rel):
         state = self.state.setdefault(rel, {})
         for key, value in DEFAULT_STATE.items():
-            state.setdefault(key, list(value) if isinstance(value, list) else value)
+            state.setdefault(key, value.copy() if isinstance(value, (list, dict)) else value)
         return state
 
     @classmethod
@@ -320,7 +350,7 @@ class Project:
 
     def save(self):
         data = {'version': 1, 'escenas': self.scenes, 'personajes': self.characters, 'estado': self.state,
-                'notas_pos': self.note_pos, 'jugadores': self.players, 'master': self.master_key}
+                'notas_pos': self.note_pos, 'jugadores': self.players, 'master': self.master_key, 'notas_ven': self.note_view}
         write_atomic(self.folder / 'proyecto.json', json.dumps(data, ensure_ascii=False, indent=2))
 
     def free_path(self, sub, name):
@@ -533,12 +563,15 @@ class Card(QFrame):
         self.bar = QProgressBar()
         lay.addWidget(self.bar)
         row = QHBoxLayout()
+        self.controls = []  # lo que el jugador no toca: en su app se esconde
         self.amount = QLineEdit(placeholderText='-5 daño · 3 cura')
+        self.controls.append(self.amount)
         self.amount.returnPressed.connect(self.apply_amount)
         for text, delta in (('−1', -1), ('+1', 1)):
             button = QPushButton(text)
             button.clicked.connect(lambda _=False, d=delta: self.hp(d))
             row.addWidget(button)
+            self.controls.append(button)
         row.insertWidget(1, self.amount)
         lay.addLayout(row)
         row = QHBoxLayout()
@@ -546,9 +579,11 @@ class Card(QFrame):
         for key, text in (('pg_max', 'Máx'), ('temp', 'Temp')):
             spin = QSpinBox(maximum=999, value=state[key])
             spin.valueChanged.connect(lambda v, k=key: self.set_value(k, v))
-            row.addWidget(QLabel(text, objectName='muted'))
+            label = QLabel(text, objectName='muted')
+            row.addWidget(label)
             row.addWidget(spin)
             self.spins[key] = spin
+            self.controls += [label, spin]
         conditions = QToolButton(text='Estados', popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(conditions)
         for name in CONDITIONS:
@@ -558,6 +593,7 @@ class Card(QFrame):
             action.toggled.connect(lambda on, n=name: self.toggle(n, on))
         conditions.setMenu(menu)
         top.addWidget(conditions)
+        self.controls.append(conditions)
         lay.addLayout(row)
         self.chips = QLabel(wordWrap=True)
         self.links = QLabel(wordWrap=True, objectName='muted')
@@ -566,7 +602,10 @@ class Card(QFrame):
         lay.addWidget(self.links)
         self.shield = Shield(board.colors, state, on_change)
         self.shield.setVisible(board.initiative)
+        self.shield.setReadOnly(board.readonly)
         lay.addWidget(self.shield, alignment=Qt.AlignmentFlag.AlignHCenter)
+        for widget in self.controls:
+            widget.setVisible(not board.readonly)
         self.refresh()
 
     def refresh(self):
@@ -578,8 +617,9 @@ class Card(QFrame):
         self.spins['temp'].blockSignals(True)
         self.spins['temp'].setValue(s['temp'])  # el daño gasta temporales
         self.spins['temp'].blockSignals(False)
-        self.chips.setText(' · '.join(s['estados']))
-        self.chips.setVisible(bool(s['estados']))
+        chips = s['estados'] + [f'{name} {left}/{top}' for name, (left, top) in s.get('recursos', {}).items()]
+        self.chips.setText(' · '.join(chips))
+        self.chips.setVisible(bool(chips))
 
     def changed(self):
         self.refresh()
@@ -710,6 +750,7 @@ class Board(QWidget):
     def __init__(self, colors, traits):
         super().__init__()
         self.colors, self.traits, self.cards, self.links, self.initiative = colors, traits, {}, [], False
+        self.readonly = False  # en la app del jugador: solo mirar
         # Combate: quién tiene el turno y lo dibujado en la ronda.
         self.current, self.arrows, self.defending, self.notes, self.on_attack = None, [], set(), {}, None
         self.overlay = Overlay(self)
@@ -1166,6 +1207,12 @@ class Mesa(QMainWindow):
                 self.new_note if key == 'new' else lambda _=False: self.show_note())
             self.note_buttons[key] = button
             top.addWidget(button)
+        share = QToolButton(text='Mostrar', popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        share.setToolTip('A qué jugadores se enseña esta nota')
+        self.note_share_menu = QMenu(share)
+        self.note_share_menu.aboutToShow.connect(self.note_menu)
+        share.setMenu(self.note_share_menu)
+        top.addWidget(share)
         lay.addLayout(top)
         self.note_view = QTextBrowser(openLinks=False)
         self.note_view.anchorClicked.connect(self.follow_link)
@@ -1216,6 +1263,7 @@ class Mesa(QMainWindow):
         if self.project and name:
             try:
                 write_atomic(self.note_path(name), self.note_editor.toPlainText())
+                self.share()  # si algún jugador la ve, le llega
             except OSError as error:
                 self.statusBar().showMessage(f'No se pudo guardar la nota: {error}')
 
@@ -1435,7 +1483,15 @@ class Mesa(QMainWindow):
         self.edit_button.toggled.connect(lambda _: self.show_character(self.shown))
         box.addWidget(self.sheet)
         box.addWidget(self.sheet_edit)
-        box.addWidget(self.edit_button)
+        row = QHBoxLayout()
+        row.addWidget(self.edit_button, 1)
+        share = QToolButton(text='Jugadores', popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        share.setToolTip('Quién lleva este personaje y quién ve su ficha')
+        self.sheet_menu = QMenu(share)
+        self.sheet_menu.aboutToShow.connect(self.character_menu)
+        share.setMenu(self.sheet_menu)
+        row.addWidget(share)
+        box.addLayout(row)
         self.sheet_box.hide()
         lay.addWidget(self.chars, 1)
         lay.addWidget(self.sheet_box, 2)
@@ -1603,7 +1659,7 @@ class Mesa(QMainWindow):
             return
         if self.project and not self.project.players:
             self.edit_players()
-        server = Servidor(self.players_changed) if self.project and self.project.players else None
+        server = Servidor(self.players_changed, self.player_request) if self.project and self.project.players else None
         if not server or not server.escuchar():
             self.serve_action.blockSignals(True)
             self.serve_action.setChecked(False)
@@ -1629,9 +1685,89 @@ class Mesa(QMainWindow):
     def publish(self):
         if self.server and self.project:
             scene = self.scene()
-            self.server.publicar(self.project.folder, vista(
-                self.project, '' if scene is self.default_scene else scene['image'],
-                self.combat.current() if self.combat else None, self.initiative.isChecked()), self.project.players)
+            args = (self.project, '' if scene is self.default_scene else scene['image'],
+                    self.combat.current() if self.combat else None, self.initiative.isChecked())
+            self.server.publicar(self.project.folder, lambda user: vista(*args, user), self.project.players)
+
+    def player_request(self, user, message):
+        """Lo que pide un jugador sobre su personaje: gastar o recuperar un recurso, o descansar (el máster decide)."""
+        rel = next((r for r in self.project.characters if self.project.char_state(r)['jugador'] == user), None)
+        try:
+            text = self.project.path(rel).read_text(encoding='utf-8')
+        except (TypeError, OSError, UnicodeDecodeError):  # sin personaje, o ficha que no es texto
+            return
+        state = self.project.char_state(rel)
+        sync_resources(state, text)
+        if message.get('tipo') == 'recurso':
+            value, name = message.get('valor'), message.get('nombre')
+            if name not in state['recursos'] or not isinstance(value, int) or not 0 <= value <= state['recursos'][name][1]:
+                return
+            state['recursos'][name][0] = value
+        elif message.get('cual') in ('corto', 'largo'):
+            kind = message['cual']
+            answer = QMessageBox.question(self, 'Descanso', f'{user} quiere hacer un descanso {kind} con {self.name(rel)}. '
+                                          '¿Lo permites?')
+            if answer != QMessageBox.StandardButton.Yes:
+                self.server and self.server.avisa(user, f'El máster no permite el descanso {kind}.')
+                return
+            rest(state, text, kind)
+            self.server and self.server.avisa(user, f'Descanso {kind} hecho.')
+        else:
+            return
+        if rel in self.board.cards:
+            self.board.cards[rel].refresh()
+        self.card_changed()
+
+    def visibility_menu(self, menu, who, on_change, owner=None):
+        """Menú «quién ve esto»: Todos o jugadores sueltos; con owner, también quién lleva el personaje."""
+        menu.clear()
+        players = sorted(self.project.players) if self.project else []
+        if not players:
+            menu.addAction('Sin jugadores: Partida → Jugadores…').setEnabled(False)
+            return
+        if owner is not None:
+            menu.addSection('Lo lleva')
+            for name in ['', *players]:
+                a = menu.addAction(name or 'Nadie (lo lleva el máster)', lambda n=name: on_change(owner=n))
+                a.setCheckable(True)
+                a.setChecked(owner == name)
+            menu.addSection('Ven la ficha entera')
+        for name in ['*', *players]:
+            a = menu.addAction('Todos' if name == '*' else name,
+                               lambda n=name: on_change(who=[x for x in who if x != n] if n in who else who + [n]))
+            a.setCheckable(True)
+            a.setChecked(name in who)
+
+    def character_menu(self):
+        rel = self.shown.data(Qt.ItemDataRole.UserRole) if self.shown and self.project else None
+        if not rel:
+            self.sheet_menu.clear()
+            return
+        state = self.project.char_state(rel)
+
+        def change(who=None, owner=None):
+            if owner is not None:
+                state['jugador'] = owner
+            if who is not None:
+                state['ven'] = who
+            self.save()
+
+        self.visibility_menu(self.sheet_menu, state['ven'], change, owner=state['jugador'])
+
+    def note_menu(self):
+        name = self.note_pick.currentText()
+        if not name or not self.project:
+            self.note_share_menu.clear()
+            return
+
+        def change(who=None, owner=None):
+            if who:
+                self.project.note_view[name] = who
+            else:
+                self.project.note_view.pop(name, None)
+            self.save()
+
+        self.visibility_menu(self.note_share_menu, self.project.note_view.get(name, []), change)
 
     def ask_password(self, title, text):
         password, ok = QInputDialog.getText(self, title, text, QLineEdit.EchoMode.Password)
@@ -1979,7 +2115,10 @@ class Mesa(QMainWindow):
                 links += [(rel, f'personajes/{name}', label) for name, label in relations(text)
                           if f'personajes/{name}' in rels]
                 self.subtitles[rel], self.armors[rel] = summary(text), armor(text)
+                sync_resources(self.project.char_state(rel), text)
         self.board.set_links(links)
+        for card in self.board.cards.values():
+            card.refresh()
         self.refresh_roster()
 
     def open_character(self, rel):
@@ -2061,6 +2200,7 @@ class Mesa(QMainWindow):
             try:
                 write_atomic(self.char_path(item), self.sheet_edit.toPlainText())
                 self.refresh_links()
+                self.save()  # los recursos siguen a la ficha, y a quien la vea le llega
             except OSError as error:
                 self.statusBar().showMessage(f'No se pudo guardar la ficha: {error}')
 

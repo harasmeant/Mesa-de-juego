@@ -20,6 +20,10 @@
 
 **Invocaciones:** Estallido agonizante · Vista del diablo
 
+## Recursos
+- Espacios de pacto (nivel 2): 2/2 (corto)
+- Dados de golpe: 3/3 (largo)
+
 ## Rasgos y dotes
 **Libro de las Sombras:** escrito con tinta que gotea agua salada.
 

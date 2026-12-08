@@ -25,6 +25,9 @@ Cada jugador tiene la app y ve en vivo, en su ordenador, la escena y la mesa de 
 
 - **Máster**: Partida → Jugadores… crea una cuenta (usuario y contraseña) para cada jugador; Partida → Abrir a jugadores enseña las direcciones a las que conectarse. Partida → Contraseña de máster protege la partida al abrirla como máster.
 - **Jugador**: `python3 mesa.py --jugador` (o Partida → Unirse a una partida), con la dirección del máster, su usuario y su contraseña. A distancia, instalad todos [Tailscale](https://tailscale.com) y usad la IP del máster que empieza por `100.`; en la misma wifi vale la de casa. Puerto 47470.
+- **Qué ve cada jugador**: la escena y la mesa de personajes; en la ficha de un personaje, el botón **Jugadores** dice quién lo lleva (ese jugador ve siempre su ficha) y quién más ve la ficha entera; en las notas, **Mostrar** dice a quién se enseña cada una («Todos» o jugadores sueltos).
+- **Pantalla del jugador**: a la izquierda sus notas (en `mis-notas/`, el máster no las ve) y las que el máster le enseña; en el centro el mapa en vivo; a la derecha su ficha con los recursos y los botones de descanso corto y largo (el máster los permite o no).
+- **Recursos**: en la ficha, una sección `## Recursos` con líneas `- Maná: 12/12 (largo)` o `- Ki: 3/3 (corto)`; el paréntesis dice qué descanso lo recupera (el largo recupera todo y los PG). El jugador los gasta con −/+ y el máster los ve en la tarjeta.
 - El jugador guarda un espejo en `Partidas/<partida>.mesa` con solo lo que el máster deja ver; al entrar se pone al día (lo nuevo llega, lo que el máster quitó se borra). Las cuentas y la contraseña de máster nunca salen del ordenador del máster.
 
 ## Mods (tablas y plantillas de la comunidad)

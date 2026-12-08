@@ -55,6 +55,12 @@
 | Trucos | — | |
 | 1 | | |
 
+## Recursos
+Lo que se gasta y se recupera: «actual/máximo» y, entre paréntesis, qué descanso lo recupera (el largo recupera todo).
+- Dados de golpe: 1/1 (largo)
+- Espacios de conjuro nivel 1: 0/0 (largo)
+- Inspiración: 0/1
+
 ## Competencias e idiomas
 
 ## Rasgos y dotes

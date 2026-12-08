@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkInterface, QTcpServer, QTcpSocket
 
 PUERTO = 47470
-CARPETAS = ('imagenes', 'personajes')  # lo único que un espejo recibe como archivo
+CARPETAS = ('imagenes', 'personajes', 'notas')  # lo único que un espejo recibe como archivo
 MAX_JUGADOR = 1 << 20   # lo que manda un jugador es pequeño
 MAX_MASTER = 96 << 20   # una imagen en base64
 
@@ -54,12 +54,24 @@ def manifiesto(carpeta):
             for sub in CARPETAS if (carpeta / sub).is_dir() for p in sorted((carpeta / sub).rglob('*')) if p.is_file()}
 
 
-def vista(project, escena, turno, iniciativa):
-    """Lo que ven los jugadores: la escena proyectada y la mesa de personajes (los marcados en el Reparto)."""
-    rels = [rel for rel in project.characters if project.char_state(rel)['mesa']]
+def sees(who, user):
+    """Lista de quién ve algo: '*' es todo el mundo."""
+    return '*' in who or user in who
+
+
+def vista(project, escena, turno, iniciativa, usuario):
+    """Lo que ve un jugador: la escena proyectada, la mesa de personajes (los marcados en el Reparto), su personaje,
+    y las fichas y notas que el máster le enseña. Nada de quién ve qué: eso es del máster."""
+    state = project.char_state
+    rels = [rel for rel in project.characters if state(rel)['mesa']]
+    mine = next((rel for rel in project.characters if state(rel)['jugador'] == usuario), None)
+    sheets = [rel for rel in project.characters if (rel == mine or sees(state(rel)['ven'], usuario))
+              and rel.lower().endswith('.md')]
     return {'escena': escena if segura(escena) else '', 'personajes': rels,
-            'estado': {rel: project.char_state(rel) for rel in rels},
-            'turno': turno if turno in rels else None, 'iniciativa': bool(iniciativa)}
+            'estado': {rel: {k: v for k, v in state(rel).items() if k != 'ven'} for rel in rels + [mine] if rel},
+            'turno': turno if turno in rels else None, 'iniciativa': bool(iniciativa), 'mio': mine,
+            'fichas': sheets, 'notas': sorted(f"notas/{name.replace('/', '-')}.md" for name, who in project.note_view.items()
+                                              if sees(who, usuario))}
 
 
 def espejo(v):
@@ -105,12 +117,13 @@ def direcciones():
 
 
 class Servidor:
-    """En la app del máster. publicar() con cada cambio; avisar(texto) cuenta quién entra y sale.
-    cuentas: {usuario: contraseña cifrada} de la partida abierta."""
+    """En la app del máster. publicar() con cada cambio; avisar(texto) cuenta quién entra y sale y
+    pedir(usuario, mensaje) recibe lo que piden los jugadores (recurso, descanso).
+    vista_de(usuario): lo que ve ese jugador; cuentas: {usuario: contraseña cifrada} de la partida abierta."""
 
-    def __init__(self, avisar):
-        self.avisar, self.cuentas = avisar, {}
-        self.carpeta = self.vista = None
+    def __init__(self, avisar, pedir):
+        self.avisar, self.pedir, self.cuentas = avisar, pedir, {}
+        self.carpeta = self.vista_de = None
         self.clientes = {}  # socket → {'nombre': None hasta dar la clave, 'buf', 'tiene': None hasta «tengo»}
         self.hashes = {}  # ruta → (mtime, tamaño, sha256): no releer la imagen en cada cambio de vida
         self.tcp = QTcpServer()
@@ -166,6 +179,13 @@ class Servidor:
         elif m.get('tipo') == 'tengo' and isinstance(m.get('archivos'), dict):
             c['tiene'] = {k: v for k, v in m['archivos'].items() if isinstance(k, str) and isinstance(v, str)}
             self.envia_vista(s, c)
+        elif c['tiene'] is not None and m.get('tipo') in ('recurso', 'descanso'):
+            self.pedir(c['nombre'], m)
+
+    def avisa(self, usuario, texto):
+        for s, c in self.clientes.items():
+            if c['nombre'] == usuario:
+                envia(s, {'tipo': 'aviso', 'texto': texto})
 
     def presenta(self, s, c):
         """Nombre de la partida: el jugador abre (o crea) su espejo y dice qué tiene."""
@@ -173,9 +193,9 @@ class Servidor:
         if self.carpeta:
             envia(s, {'tipo': 'partida', 'nombre': self.carpeta.stem})
 
-    def publicar(self, carpeta, v, cuentas):
+    def publicar(self, carpeta, vista_de, cuentas):
         otra = carpeta != self.carpeta
-        self.carpeta, self.vista, self.cuentas = carpeta, v, cuentas
+        self.carpeta, self.vista_de, self.cuentas = carpeta, vista_de, cuentas
         for s, c in list(self.clientes.items()):
             if c['nombre'] and c['nombre'] not in cuentas:  # el máster le quitó la cuenta, o cambió de partida
                 envia(s, {'tipo': 'error', 'texto': 'Ya no tienes cuenta en esta partida'})
@@ -195,19 +215,21 @@ class Servidor:
         return cached[2]
 
     def envia_vista(self, s, c):
-        if not self.vista:
+        if not self.vista_de:
             return
-        rel = self.vista['escena']
-        gone = sorted(set(c['tiene']) - {rel})  # lo que el máster ya no deja ver sale también del espejo
+        v = self.vista_de(c['nombre'])
+        needed = [rel for rel in [v['escena'], *v['fichas'], *v['notas']] if segura(rel) and (self.carpeta / rel).is_file()]
+        gone = sorted(set(c['tiene']) - set(needed))  # lo que el máster ya no deja ver sale también del espejo
         if gone:
             envia(s, {'tipo': 'borra', 'rutas': gone})
             for old in gone:
                 del c['tiene'][old]
-        if rel and (self.carpeta / rel).is_file() and c['tiene'].get(rel) != self.hash(rel):
-            datos = (self.carpeta / rel).read_bytes()
-            envia(s, {'tipo': 'archivo', 'ruta': rel, 'datos': base64.b64encode(datos).decode()})
-            c['tiene'][rel] = self.hash(rel)
-        envia(s, {'tipo': 'vista', 'vista': self.vista})
+        for rel in needed:
+            if c['tiene'].get(rel) != self.hash(rel):
+                datos = (self.carpeta / rel).read_bytes()
+                envia(s, {'tipo': 'archivo', 'ruta': rel, 'datos': base64.b64encode(datos).decode()})
+                c['tiene'][rel] = self.hash(rel)
+        envia(s, {'tipo': 'vista', 'vista': v})
 
 
 class Cliente:
@@ -229,6 +251,11 @@ class Cliente:
         self.avisar(f'Conectando con {host}…')
         self.sock.connectToHost(host, puerto)
 
+    def pide(self, mensaje):
+        """Petición al máster (recurso, descanso): él la valida y la vista nueva trae el resultado."""
+        if self.sock.state() == QAbstractSocket.SocketState.ConnectedState:
+            envia(self.sock, mensaje)
+
     def lee(self):
         try:
             mensajes = lineas(self.buf, self.sock.readAll().data(), MAX_MASTER)
@@ -244,7 +271,7 @@ class Cliente:
 
     def atiende(self, m):
         tipo = m.get('tipo')
-        if tipo == 'error':
+        if tipo in ('error', 'aviso'):
             self.avisar(str(m.get('texto')))
         elif tipo == 'partida':
             nombre = str(m.get('nombre', ''))
@@ -261,7 +288,8 @@ class Cliente:
                 (self.carpeta / rel).unlink(missing_ok=True)
         elif tipo == 'vista' and self.carpeta and isinstance(m.get('vista'), dict):
             v = m['vista']
-            if not (v['escena'] == '' or segura(v['escena'])) or not all(map(segura, v['personajes'])):
+            rels = [*v['personajes'], *v['fichas'], *v['notas']] + ([v['mio']] if v['mio'] else [])
+            if not (v['escena'] == '' or segura(v['escena'])) or not all(map(segura, rels)):
                 raise ValueError('ruta fuera de la partida')
             escribe(self.carpeta / 'proyecto.json', json.dumps(espejo(v), ensure_ascii=False, indent=2).encode())
             self.al_ver(self.carpeta, v)

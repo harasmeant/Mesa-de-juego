@@ -36,6 +36,11 @@
 Cota de malla, escudo con la gaviota de los Lanzagris, espada larga del padre, 4 jabalinas.
 **Monedas:** 12 po
 
+## Recursos
+- Tomar aliento: 1/1 (corto)
+- Oleada de acción: 1/1 (corto)
+- Dados de golpe: 3/3 (largo)
+
 ## Personalidad
 **Ideales:** La familia primero.
 **Vínculos:** Juró a su madre traer de vuelta a su hermano pequeño… y a su padre.

@@ -27,6 +27,10 @@
 ## Rasgos y dotes
 **Acción astuta** · **Manos rápidas** · **Trepar a la carrera**
 
+## Recursos
+- Dados de golpe: 3/3 (largo)
+- Inspiración: 0/1
+
 ## Equipo
 Herramientas de ladrón, una llave de bronce que nadie sabe qué abre (era del padre).
 

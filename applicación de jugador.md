@@ -13,7 +13,7 @@ Los jugadores tienen su propia app, conectada a la del máster, en vez de ver el
   - **Derecha, su ficha**: la ficha completa como la ve el máster. Arriba, unos contadores que el jugador maneja: PG, maná o espacios de conjuro, dados de golpe, usos de habilidades, inspiración y estados. Debajo, los botones «Descanso corto» y «Descanso largo», que rellenan lo que toque y piden al máster que lo confirme.
 - **Recursos de la ficha**: se escriben en la plantilla del personaje con una línea como `- Maná: 12/12 (largo)` o `- Ki: 3/3 (corto)`, donde lo que va entre paréntesis dice qué descanso lo recupera. Así cada sistema de juego o mod pone los suyos. Lo que se gasta va al `estado` del `proyecto.json` del máster, igual que los PG. Cuando el jugador cambia un contador, envía `{recurso: {nombre, valor}}`; el máster lo aplica y lo reenvía, y así el máster también lo ve en su tarjeta.
 - **Cuentas**: cada partida tiene contraseña de máster y una cuenta (usuario y contraseña) por jugador, guardadas cifradas en el `.mesa` del máster. Un jugador entra con su cuenta y solo recibe lo que el máster deja ver, así que aunque abra su espejo con la app como máster no hay nada más dentro.
-- **Quién ve qué**: el máster decide por cada cosa (escena, ficha o nota) si la ve todo el mundo o solo ciertos jugadores. Cada jugador recibe su propia vista. Esto entra en la fase 2; en la fase 1 todos ven lo mismo: la escena y la mesa.
+- **Quién ve qué**: el máster decide por cada cosa (escena, ficha o nota) si la ve todo el mundo o solo ciertos jugadores. Cada jugador recibe su propia vista. Hecho en la fase 2: botón «Jugadores» en la ficha y «Mostrar» en las notas.
 - **El `.mesa` del máster manda.** La copia del jugador es un espejo: contiene solo lo que el máster deja ver y no se edita. Nada de lo que envía un jugador se escribe como archivo en el `.mesa` del máster.
 
 - **Animaciones**: lo que hace el máster no aparece de golpe en las pantallas de los jugadores, sino con una animación. Al cambiar de escena hay un fundido. Los PG suben o bajan contando y la tarjeta parpadea en rojo con el daño o en verde con la curación. Un estado nuevo entra con un pequeño salto. El ataque se ve como una flecha que va del atacante al objetivo. Al pasar turno, el halo pasa de una tarjeta a otra. Una ficha o nota recién mostrada se despliega.
@@ -47,7 +47,7 @@ Máster (mesa.py)  ── QTcpServer, puerto 47470 ──►  Jugador (mesa.py -
 ## Fases
 
 1. **Espejo** ✅: conectar con usuario y contraseña, sincronizar la copia y ver la escena y el tablero en vivo (solo mirar).
-2. **La pantalla del jugador**: tres columnas (notas, mapa y su ficha), sus notas propias, los recursos con sus contadores, los descansos corto y largo, y «Mostrar a los jugadores» en fichas y notas.
+2. **La pantalla del jugador** ✅: tres columnas (notas, mapa y su ficha), sus notas propias, los recursos con sus contadores, los descansos corto y largo, y «Mostrar a los jugadores» en fichas y notas.
 3. **Acciones y animaciones**: Atacar con tirada a la vista, Aceptar/Rechazar del máster, tiradas libres, el dado que bota desde la tarjeta, las animaciones de PG, estados, flechas y turno, y el aviso de «te toca».
 4. **Más adelante**: mover la propia ficha en el mapa, editar la propia ficha (el máster aprueba), chat y el visor de mapas cuando esté hecho, que se enviaría igual que las escenas.
 
