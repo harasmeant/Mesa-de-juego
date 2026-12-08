@@ -251,6 +251,18 @@ def test_bags_say_what_each_one_carries():
         assert vista(project, '', None, False, 'Luis', bolsas=holders)['notas'] == []
 
 
+def test_character_look_from_class_species_and_master():
+    from mesa import look, stat_table
+    brenna = '# Brenna\n\n**Clase y nivel:** Guerrera 3 · **Especie:** Elfa\n\n## Historia\nBruja no.'
+    assert look(brenna, {}) == {'color': '#b5493c', 'adornos': ['rombo', 'greca', 'hoja'], 'retrato': ''}  # la historia no cuenta
+    assert look(brenna, {'color': '#123456', 'retrato': 'imagenes/b.png'})['color'] == '#123456'  # manda el máster
+    assert look('*El Señor de las Velas Ahogadas · patrón de brujos*', {})['color'] == '#4f9e9a'  # criatura antes que clase
+    assert look('Un tabernero', {}) == {'color': '', 'adornos': [], 'retrato': ''}
+    text, stats = stat_table('Antes\n| FUE | DES | CON |\n|:-:|:-:|:-:|\n| 16 (+3) | 12 (+1) | 8 (−1) |\nDespués')
+    assert text == 'Antes\nDespués' and stats == [('FUE', '16 (+3)'), ('DES', '12 (+1)'), ('CON', '8 (−1)')]
+    assert stat_table('| Arma | +5 |\n|-|-|\n| x | y |') == ('| Arma | +5 |\n|-|-|\n| x | y |', [])
+
+
 def test_player_mirror_follows_master():
     """Máster y jugador de verdad por la red (en este ordenador): clave, archivos que faltan y vista en vivo."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
@@ -345,5 +357,6 @@ if __name__ == '__main__':
     test_simultaneous_turns_resolve_together()
     test_players_see_only_the_branches_they_know()
     test_bags_say_what_each_one_carries()
+    test_character_look_from_class_species_and_master()
     test_player_mirror_follows_master()
     print('ok')

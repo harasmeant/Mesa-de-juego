@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QTextBrowser, QWidget)
 
 from marco import attach_frame
-from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, paint_backdrop,
+from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, show_sheet, paint_backdrop,
                   panel, parse_dice, write_atomic)
 from red import PUERTO, Cliente
 
@@ -287,7 +287,8 @@ class Jugador(QMainWindow):
         try:
             text = (folder / mine).read_text(encoding='utf-8')
             notes = {Path(rel).stem: (folder / rel).read_text(encoding='utf-8') for rel in v['notas'] if (folder / rel).is_file()}
-            self.sheet.setMarkdown(linkify(text + inventory(Path(mine).stem, text, notes, {Path(r).stem for r in v['personajes'] + [mine]})))
+            show_sheet(self.sheet, text, Path(mine).stem, v.get('aspecto', {}).get(mine, {}), folder, self.board.traits,
+                       inventory(Path(mine).stem, text, notes, {Path(r).stem for r in v['personajes'] + [mine]}))
         except (OSError, UnicodeDecodeError):
             self.sheet.setMarkdown('Tu ficha no es de texto: pídesela al máster.')
 
@@ -328,6 +329,7 @@ class Jugador(QMainWindow):
         project = Project(carpeta)
         self.setWindowTitle(f'{carpeta.stem} · Mesa de juego · jugador')
         self.stage.show_image(carpeta / vista['escena'] if vista['escena'] else self.wallpaper)
+        self.board.looks, self.board.folder = vista.get('aspecto', {}), carpeta
         self.board.set_cards([(rel, project.char_state(rel)) for rel in project.characters],
                              lambda: None, lambda _: None)
         self.board.set_links([tuple(x) for x in vista.get('ramas', [])])

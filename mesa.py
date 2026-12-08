@@ -19,12 +19,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
 
-from PySide6.QtCore import (QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
+from PySide6.QtCore import (QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation)
-from PySide6.QtGui import (QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette,
-                           QIntValidator, QKeySequence, QPen, QPixmap, QShortcut)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
+                           QPalette, QIntValidator, QKeySequence, QPen, QPixmap, QShortcut, QTextBlockFormat, QTextCharFormat,
+                           QTextCursor, QTextDocument)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout,
@@ -66,8 +67,8 @@ except ImportError:
     pass
 # Ramas y marco de PrOSperus copiados aquí: la mesa luce igual también sin él (p. ej. en Windows).
 from marco import attach_frame
-from ramas import _heading, branch, feather_paths
-from red import PUERTO, Servidor, cifra, comprueba, direcciones, vista
+from ramas import _heading, branch, feather_paths, flourish
+from red import PUERTO, Servidor, cifra, comprueba, direcciones, segura, vista
 
 # Sin PrOSperus: su paleta y su estilo de ramas, guardados en recursos/tema.json.
 _THEME = json.loads((HERE / 'recursos' / 'tema.json').read_text(encoding='utf-8'))
@@ -120,7 +121,7 @@ def build_prompt(scene):
 # jugador: usuario que lo lleva (ve siempre su ficha); ven: usuarios que ven la ficha entera ('*' = todos);
 # recursos: {nombre: [quedan, máximo]} sacados de la ficha (maná, ki, dados de golpe…).
 DEFAULT_STATE = {'mesa': False, 'pg': 10, 'pg_max': 10, 'temp': 0, 'estados': [], 'jugador': '', 'ven': [],
-                 'recursos': {}}
+                 'recursos': {}, 'retrato': '', 'color': ''}
 CONDITIONS = ['Agarrado', 'Apresado', 'Asustado', 'Aturdido', 'Cegado', 'Derribado', 'Ensordecido', 'Envenenado',
               'Hechizado', 'Incapacitado', 'Inconsciente', 'Invisible', 'Paralizado', 'Petrificado', 'Agotamiento',
               'Concentración', 'Inspiración']
@@ -243,6 +244,214 @@ def summary(text):
             first = line.split('·')[0]
             return first.split(':', 1)[-1].strip()
     return ''
+
+
+# Aspecto según la cabecera de la ficha (antes del primer «## »): (palabras, color, adornos de sus ramas).
+# Primero el tipo de criatura, luego la clase; la especie añade un adorno.
+MOTIFS = [(r'no muert|espectr|fantasm|ahogad', '#4f9e9a', ('zarcillo', 'seta')),
+          (r'demonio|diablo|infernal|dragón', '#c8423b', ('destello', 'greca')),
+          (r'guerrer|bárbar|caballer', '#b5493c', ('rombo', 'greca')),
+          (r'paladí|clérig|sacerdot|obisp', '#c9952e', ('lirio', 'destello')),
+          (r'bruj|hechicer|nigromant', '#8e62c9', ('pavo', 'destello')),
+          (r'\bmag[oa]s?\b', '#4f82c9', ('destello', 'zarcillo')),
+          (r'pícar|ladr[oó]n|asesin', '#5f8a74', ('pluma',)),
+          (r'druid|explorador|guardabosques', '#5f9a4c', ('hoja', 'seta')),
+          (r'\bbard[oa]|juglar', '#c4608f', ('zarcillo', 'pluma')),
+          (r'\bmonj', '#cf7a35', ('hoja', 'rombo'))]
+SPECIES = [(r'\belf[oa]', 'hoja'), (r'\benan[oa]', 'greca'), (r'\bmedian[oa]', 'seta'), (r'tiefling|tiflin', 'destello'),
+           (r'dracónid', 'rombo'), (r'\bgnom', 'zarcillo'), (r'\borc[oa]', 'greca')]
+
+
+def look(text, state):
+    """Aspecto de un personaje: su color (el que eligió el máster o el de su clase), los adornos de sus ramas y su retrato."""
+    head = text.split('\n## ')[0].lower()
+    color, kinds = '', []
+    for words, tone, found in MOTIFS:
+        if re.search(words, head):
+            color, kinds = tone, list(found)
+            break
+    kinds += next(([kind] for words, kind in SPECIES if re.search(words, head) and kind not in kinds), [])
+    return {'color': state.get('color') or color, 'adornos': kinds, 'retrato': state.get('retrato', '')}
+
+
+def with_ornaments(traits, kinds):
+    """Los traits del tema con los adornos de un personaje en sus ramas."""
+    if not kinds:
+        return traits
+    return {**(traits or {}), 'ornaments': [{'kind': k, 'density': .22, 'size': 1, 'opacity': 1, 'angle': 50,
+                                             'side': 'ambos'} for k in kinds]}
+
+
+def portrait(path, size, color):
+    """Retrato redondo con un aro de su color, o None si no hay imagen."""
+    image = QPixmap(str(path)) if path else QPixmap()
+    if image.isNull():
+        return None
+    image = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    ring = QRectF(2, 2, size - 4, size - 4)
+    clip = QPainterPath()
+    clip.addEllipse(ring)
+    painter.setClipPath(clip)
+    painter.drawPixmap((size - image.width()) // 2, (size - image.height()) // 2, image)
+    painter.setClipping(False)
+    painter.setPen(QPen(QColor(color), 3))
+    painter.drawEllipse(ring)
+    painter.end()
+    return out
+
+
+STATS = ('FUE', 'DES', 'CON', 'INT', 'SAB', 'CAR')
+PARCHMENT, INK = '#efe4cf', '#2b1d14'
+SERIF = ['Alegreya', 'Georgia', 'DejaVu Serif', 'serif']
+
+
+def stat_table(text):
+    """Saca la tabla de atributos (| FUE | DES | …) del texto: (texto sin ella, [(atributo, valor)])."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines[:-2]):
+        cells = [c.strip(' *') for c in line.strip().strip('|').split('|')]
+        if line.lstrip().startswith('|') and sum(c.upper() in STATS for c in cells) >= 3:
+            values = [c.strip(' *') for c in lines[i + 2].strip().strip('|').split('|')]
+            return '\n'.join(lines[:i] + lines[i + 3:]), list(zip(cells, values))
+    return text, []
+
+
+def sheet_header(width, name, subtitle, aspect, folder, traits, stats, seed):
+    """Cabecera de la ficha en pergamino: retrato, nombre, subtítulo, remate de ramas con los adornos de su clase
+    y los atributos en escudos."""
+    color = QColor(aspect.get('color') or '#7a5a3a')
+    image = QImage(width, 150 + (84 if stats else 0), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    x, size = 6, 120 if width >= 480 else 84
+    picture = portrait(folder / aspect['retrato'], size, color) if folder and segura(aspect.get('retrato')) else None
+    if picture:
+        painter.drawPixmap(4, 6, picture)
+        x = size + 18
+    font = QFont()
+    font.setFamilies(SERIF)
+    font.setBold(True)
+    for pixels in range(32, 19, -2):  # el nombre entero si cabe, más pequeño en una columna estrecha
+        font.setPixelSize(pixels)
+        painter.setFont(font)
+        if painter.fontMetrics().horizontalAdvance(name) <= width - x - 6:
+            break
+    painter.setPen(QColor(INK))
+    painter.drawText(QRectF(x, 16, width - x - 6, 44), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                     painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, width - x - 6))
+    font.setPixelSize(17)
+    font.setBold(False)
+    font.setItalic(True)
+    painter.setFont(font)
+    painter.setPen(color.darker(150))
+    painter.drawText(QRectF(x, 62, width - x - 6, 26), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                     painter.fontMetrics().elidedText(subtitle, Qt.TextElideMode.ElideRight, width - x - 6))
+    flourish(painter, x, width - 6, 112, color, seed, with_ornaments(traits, aspect.get('adornos')))
+    if stats:
+        step = min(76, (width - 12) / len(stats))
+        left = (width - step * len(stats)) / 2
+        for k, (stat, value) in enumerate(stats):
+            box = QRectF(left + k * step + 5, 150, step - 10, 78)
+            path = shield_path(box)
+            painter.fillPath(path, QColor(255, 250, 238))
+            painter.strokePath(path, QPen(color.darker(120), 2))
+            score, _, mod = value.partition('(')
+            font.setItalic(False)
+            font.setBold(True)
+            font.setPixelSize(12)
+            painter.setFont(font)
+            painter.setPen(color.darker(160))
+            painter.drawText(box.adjusted(0, 8, 0, 0), Qt.AlignmentFlag.AlignHCenter, stat)
+            font.setPixelSize(22)
+            painter.setFont(font)
+            painter.setPen(QColor(INK))
+            painter.drawText(box.adjusted(0, 24, 0, 0), Qt.AlignmentFlag.AlignHCenter, score.strip())
+            font.setPixelSize(13)
+            font.setBold(False)
+            painter.setFont(font)
+            painter.drawText(box.adjusted(0, 52, 0, 0), Qt.AlignmentFlag.AlignHCenter, mod.strip(' )'))
+    painter.end()
+    return image
+
+
+def show_sheet(view, text, name, aspect, folder, traits, extra=''):
+    """Ficha .md como pergamino: cabecera pintada, títulos en el color del personaje y el resto en tinta."""
+    color = QColor(aspect.get('color') or '#7a5a3a')
+    view.setStyleSheet(f'QTextBrowser {{ background: {PARCHMENT}; color: {INK}; border-radius: 8px; }}')
+    palette = QPalette()
+    palette.setColor(QPalette.ColorRole.Link, color.darker(170))
+    view.setPalette(palette)
+    lines = text.lstrip().split('\n', 1)
+    body = lines[1] if lines[0].startswith('# ') and len(lines) > 1 else text  # el título va en la cabecera
+    subtitle = summary(body)
+    body, stats = stat_table(body)
+    view.setMarkdown(linkify(body + extra))
+    doc = view.document()
+    heading = QTextCharFormat()
+    heading.setForeground(color.darker(150))
+    heading.setFontFamilies(SERIF)
+    link = QTextCharFormat()
+    link.setForeground(color.darker(170))
+    block = doc.begin()
+    while block.isValid():
+        if block.blockFormat().headingLevel():
+            cursor = QTextCursor(block)
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(heading)
+        it = block.begin()
+        while not it.atEnd():  # los enlaces, en tinta de su color: el del tema no se lee sobre el pergamino
+            fragment = it.fragment()
+            if fragment.charFormat().isAnchor():
+                cursor = QTextCursor(doc)
+                cursor.setPosition(fragment.position())
+                cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                cursor.mergeCharFormat(link)
+            it += 1
+        block = block.next()
+    width = max(260, int(view.viewport().width() - 2 * doc.documentMargin() - 6))
+    if not hasattr(view, 'sheet_again'):  # al cambiar de ancho, la cabecera se vuelve a pintar a la medida
+        view.sheet_again = SheetResize(view)
+        view.viewport().installEventFilter(view.sheet_again)
+    view.sheet_again.args, view.sheet_again.width = (view, text, name, aspect, folder, traits, extra), width
+    doc.addResource(QTextDocument.ResourceType.ImageResource, QUrl('ficha://cabecera'),
+                    sheet_header(width, name, subtitle, aspect, folder, traits, stats, zlib.crc32(name.encode())))
+    cursor = QTextCursor(doc)
+    cursor.insertBlock()
+    cursor.movePosition(QTextCursor.MoveOperation.Start)
+    cursor.setBlockFormat(QTextBlockFormat())
+    cursor.insertImage('ficha://cabecera')
+
+
+class SheetResize(QObject):
+    """Vuelve a pintar la ficha en pergamino cuando su visor cambia de ancho."""
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.args, self.width = None, 0
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize and self.args:
+            view = self.args[0]
+            # Con margen: la barra de desplazamiento que aparece o se va no vuelve a pintarla (ni da vueltas).
+            if abs(max(260, int(view.viewport().width() - 2 * view.document().documentMargin() - 6)) - self.width) > 24:
+                bar = view.verticalScrollBar().value()
+                QTimer.singleShot(0, lambda args=self.args: self.args is args and (show_sheet(*args),
+                                                                                   view.verticalScrollBar().setValue(bar)))
+        return False
+
+
+def plain_view(view, markdown):
+    """Un visor que enseñó una ficha vuelve al aspecto de siempre (notas)."""
+    if hasattr(view, 'sheet_again'):
+        view.sheet_again.args = None
+    view.setStyleSheet('')
+    view.setPalette(QPalette())
+    view.setMarkdown(markdown)
 
 
 DICE = (4, 6, 8, 10, 12, 20, 100)
@@ -707,6 +916,7 @@ class Card(QFrame):
     def __init__(self, board, rel, state, on_change, on_open):
         super().__init__(board)
         self.rel, self.state, self.on_change, self.grab, self.home = rel, state, on_change, None, QPoint()
+        self.board, self.portrait_key = board, None
         self.setObjectName('card')
         self.setMinimumWidth(250)
         self.setMaximumWidth(250)
@@ -714,6 +924,8 @@ class Card(QFrame):
         lay = QVBoxLayout(self)
         lay.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)  # crece con sus estados y enlaces
         top = QHBoxLayout()
+        self.portrait = QLabel(visible=False)
+        top.addWidget(self.portrait)
         self.title = QLabel(f'<a href="{rel}" style="color: {board.colors.text}; text-decoration: none;">'
                             f'<b>{Path(rel).stem}</b></a>', wordWrap=True, objectName='title')
         self.title.linkActivated.connect(on_open)
@@ -769,6 +981,16 @@ class Card(QFrame):
 
     def refresh(self):
         s = self.state
+        aspect = self.board.looks.get(self.rel, {})
+        key = (aspect.get('retrato'), aspect.get('color'))
+        if key != self.portrait_key:
+            self.portrait_key = key
+            picture = portrait(self.board.folder / key[0], 52, key[1] or self.board.colors.accent) \
+                if self.board.folder and segura(key[0]) else None
+            self.portrait.setVisible(picture is not None)
+            if picture:
+                self.portrait.setPixmap(picture)
+            self.update()
         self.bar.setMaximum(max(s['pg_max'], 1))
         self.bar.setValue(min(s['pg'], s['pg_max']))
         self.bar.setFormat(f"PG {s['pg']}/{s['pg_max']}" + (f" +{s['temp']}" if s['temp'] else '')
@@ -783,6 +1005,29 @@ class Card(QFrame):
     def changed(self):
         self.refresh()
         self.on_change()
+
+    def paintEvent(self, event):
+        """Encima del fondo de la tarjeta: un velo y un borde de su color, y en la esquina una rama con sus adornos."""
+        super().paintEvent(event)
+        aspect = self.board.looks.get(self.rel, {})
+        if not aspect.get('color') and not aspect.get('adornos'):
+            return
+        color = QColor(aspect.get('color') or self.board.colors.accent)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        veil = QColor(color)
+        veil.setAlpha(30)
+        painter.setPen(QPen(color, 2))
+        painter.setBrush(veil)
+        painter.drawRoundedRect(box, 10, 10)
+        vine = QColor(color)
+        vine.setAlpha(210)
+        corner = QPointF(box.right() - 7, box.bottom() - 7)
+        length = min(95.0, box.width() * .38)
+        traits, seed = with_ornaments(self.board.traits, aspect.get('adornos')), zlib.crc32(self.rel.encode())
+        branch(painter, corner, corner - QPointF(length, 0), 1.8, .5, vine, seed, 2, .06, traits)
+        branch(painter, corner, corner - QPointF(0, min(length * .6, box.height() * .5)), 1.8, .5, vine, seed + 1, 2, .06, traits)
 
     def hp(self, delta):
         apply_hp(self.state, delta)
@@ -1064,6 +1309,7 @@ class Board(QWidget):
         super().__init__()
         self.colors, self.traits, self.cards, self.links, self.initiative = colors, traits, {}, [], False
         self.readonly = False  # en la app del jugador: solo mirar
+        self.looks, self.folder = {}, None  # {ficha: aspecto} (color, adornos, retrato) y la carpeta de la partida
         # Combate: quién tiene el turno y lo dibujado en la ronda.
         self.current, self.arrows, self.defending, self.notes, self.on_attack = None, [], set(), {}, None
         self.ready = set()  # combate simultáneo: quién tiene ya su acción preparada
@@ -1179,7 +1425,11 @@ class Board(QWidget):
             pair = frozenset((src, dst))
             if pair not in drawn:  # una rama por pareja, aunque las dos fichas se enlacen
                 drawn.add(pair)
-                branch(painter, a, b, 3.2, 1.4, color, k, 2, .22, self.traits, QRectF(self.rect()))
+                aspect = self.looks.get(src, {})  # la rama tiene el color y los adornos de quien la tiende
+                tone = QColor(aspect['color']) if aspect.get('color') else QColor(color)
+                tone.setAlpha(190)
+                branch(painter, a, b, 3.2, 1.4, tone, k, 2, .22, with_ornaments(self.traits, aspect.get('adornos')),
+                       QRectF(self.rect()))
             # En el tramo que no tapa ninguna tarjeta, cerca del origen: así se leen las dos direcciones.
             boxes = [card.geometry().adjusted(-10, -10, 10, 10) for card in self.cards.values()]
             free = [t / 40 for t in range(41) if not any(box.contains((a + (b - a) * (t / 40)).toPoint()) for box in boxes)]
@@ -1643,12 +1893,15 @@ class Mesa(QMainWindow):
     def people(self):
         return {Path(rel).stem for rel in self.project.characters}
 
-    def sheet_markdown(self, path):
-        """Ficha .md con lo que lleva en sus bolsas al final."""
+    def render_sheet(self, view, path):
+        """Ficha .md en pergamino, con lo que lleva en sus bolsas al final; una nota, como siempre."""
         text = path.read_text(encoding='utf-8')
-        if self.project and path.parent == self.project.path('personajes'):
-            text += inventory(path.stem, text, self.note_texts(), self.people())
-        return linkify(text)
+        rel = f'personajes/{path.name}'
+        if self.project and rel in self.project.characters:
+            show_sheet(view, text, path.stem, look(text, self.project.char_state(rel)), self.project.folder, self.traits,
+                       inventory(path.stem, text, self.note_texts(), self.people()))
+        else:
+            plain_view(view, linkify(text))
 
     def bag_holders(self):
         """{notas/bolsa.md: ficha de quien la lleva}: el jugador de ese personaje ve sus bolsas."""
@@ -1874,6 +2127,11 @@ class Mesa(QMainWindow):
         self.sheet_menu.aboutToShow.connect(self.character_menu)
         share.setMenu(self.sheet_menu)
         row.addWidget(share)
+        for text, slot, tip in (('Retrato…', self.set_portrait, 'Imagen del personaje: sale en su ficha y en su tarjeta'),
+                                ('Color…', self.set_color, 'Color de su tarjeta, su ficha y sus ramas (por defecto, el de su clase)')):
+            button = QPushButton(text, toolTip=tip)
+            button.clicked.connect(slot)
+            row.addWidget(button)
         box.addLayout(row)
         self.sheet_box.hide()
         lay.addWidget(self.chars, 1)
@@ -2086,7 +2344,8 @@ class Mesa(QMainWindow):
             args = (self.project, '' if scene is self.default_scene else scene['image'],
                     self.combat.current() if self.combat else None, self.initiative.isChecked())
             extra = ([(a, t, self.board.arrow_labels.get((a, t), '')) for a, t in self.board.arrows],
-                     sorted(self.board.ready), isinstance(self.combat, Volley), list(self.board.links), self.bag_holders())
+                     sorted(self.board.ready), isinstance(self.combat, Volley), list(self.board.links), self.bag_holders(),
+                     dict(self.board.looks))
             self.server.publicar(self.project.folder, lambda user: vista(*args, user, *extra), self.project.players)
 
     def player_request(self, user, message):
@@ -2719,10 +2978,45 @@ class Mesa(QMainWindow):
                           if f'personajes/{name}' in rels]
                 self.subtitles[rel], self.armors[rel] = summary(text), armor(text)
                 sync_resources(self.project.char_state(rel), text)
+                self.board.looks[rel] = look(text, self.project.char_state(rel))
+            else:
+                self.board.looks[rel] = look('', self.project.char_state(rel))
+        self.board.folder = self.project.folder
         self.board.set_links(links)
         for card in self.board.cards.values():
             card.refresh()
+            card.update()
         self.refresh_roster()
+
+    def set_portrait(self):
+        if not (self.project and self.shown):
+            return
+        source, _ = QFileDialog.getOpenFileName(self, 'Retrato del personaje', str(Path.home()),
+                                                'Imágenes (*.png *.jpg *.jpeg *.webp *.gif)')
+        if source:
+            rel = self.shown.data(Qt.ItemDataRole.UserRole)
+            try:
+                self.project.char_state(rel)['retrato'] = self.project.import_file(Path(source), 'imagenes')
+            except OSError as error:
+                self.statusBar().showMessage(f'No se pudo copiar el retrato: {error}')
+                return
+            self.look_changed()
+
+    def set_color(self):
+        if not (self.project and self.shown):
+            return
+        rel = self.shown.data(Qt.ItemDataRole.UserRole)
+        current = self.board.looks.get(rel, {}).get('color') or self.colors.accent
+        color = QColorDialog.getColor(QColor(current), self, 'Color del personaje')
+        if color.isValid():
+            self.project.char_state(rel)['color'] = color.name()
+            self.look_changed()
+
+    def look_changed(self):
+        self.save()
+        self.refresh_links()
+        self.show_character(self.shown)
+        self.share()
 
     def open_character(self, rel):
         if not self.main_view():
@@ -2749,8 +3043,9 @@ class Mesa(QMainWindow):
             if text is None:
                 self.popup_view.setPlainText('Esta ficha se abre desde el mapa (F6 para volver).')
             elif path.suffix.lower() == '.md':
-                self.popup_view.setMarkdown(self.sheet_markdown(path))
+                self.render_sheet(self.popup_view, path)
             else:
+                plain_view(self.popup_view, '')
                 self.popup_view.setPlainText(text)
         except (OSError, UnicodeDecodeError) as error:
             self.popup_view.setPlainText(f'No se puede leer: {error}')
@@ -2786,7 +3081,7 @@ class Mesa(QMainWindow):
                 self.sheet_edit.setPlainText(path.read_text(encoding='utf-8'))
                 self.sheet_edit.blockSignals(False)
             elif suffix == '.md':
-                self.sheet.setMarkdown(self.sheet_markdown(path))
+                self.render_sheet(self.sheet, path)
             elif suffix in TEXTS:
                 self.sheet.setPlainText(path.read_text(encoding='utf-8'))
             elif suffix in IMAGES:

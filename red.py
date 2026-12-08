@@ -59,7 +59,7 @@ def sees(who, user):
     return '*' in who or user in who
 
 
-def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), simultaneo=False, ramas=(), bolsas={}):
+def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), simultaneo=False, ramas=(), bolsas={}, aspecto={}):
     """Lo que ve un jugador: la escena proyectada, la mesa de personajes (los marcados en el Reparto), su personaje,
     y las fichas y notas que el máster le enseña, más las bolsas que lleva su personaje ({nota: ficha de quien la lleva}).
     Nada de quién ve qué: eso es del máster."""
@@ -76,6 +76,7 @@ def vista(project, escena, turno, iniciativa, usuario, flechas=(), listos=(), si
             # Relaciones entre los de la mesa: las de las fichas que ve, y las que el máster enseña sueltas.
             'ramas': [[src, dst, label] for src, dst, label in ramas if src in rels and dst in rels
                       and (src in sheets or sees(project.link_view.get(f'{src}>{dst}', []), usuario))],
+            'aspecto': {rel: aspecto[rel] for rel in rels + [mine] if rel in aspecto},  # color, adornos y retrato
             'fichas': sheets, 'notas': sorted({f"notas/{name.replace('/', '-')}.md" for name, who in project.note_view.items()
                                                if sees(who, usuario)} | {note for note, rel in bolsas.items() if rel == mine})}
 
@@ -230,7 +231,9 @@ class Servidor:
         if not self.vista_de:
             return
         v = self.vista_de(c['nombre'])
-        needed = [rel for rel in [v['escena'], *v['fichas'], *v['notas']] if segura(rel) and (self.carpeta / rel).is_file()]
+        portraits = [a.get('retrato', '') for a in v.get('aspecto', {}).values()]
+        needed = [rel for rel in dict.fromkeys([v['escena'], *v['fichas'], *v['notas'], *portraits])
+                  if rel and segura(rel) and (self.carpeta / rel).is_file()]
         gone = sorted(set(c['tiene']) - set(needed))  # lo que el máster ya no deja ver sale también del espejo
         if gone:
             envia(s, {'tipo': 'borra', 'rutas': gone})
