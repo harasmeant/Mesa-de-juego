@@ -232,7 +232,10 @@ class Servidor:
 
     def sale(self, s):
         c = self.clientes.pop(s, None)
-        s.deleteLater()
+        try:
+            s.deleteLater()
+        except RuntimeError:  # al cerrar la app, Qt ya lo ha borrado
+            pass
         if c and c['nombre']:
             self.avisar(f"{c['nombre']} se ha ido")
 
@@ -496,7 +499,7 @@ class Cliente:
             if not (quien is None or segura(quien)) or not all(isinstance(x, int) for x in tiradas[:20]):
                 raise ValueError('tirada rara')
             self.avisar(str(m.get('texto', '')))
-            self.al_dado(quien, int(m['caras']), tiradas[:20], int(m['total']))
+            self.al_dado(quien, int(m['caras']), tiradas[:20], int(m['total']), m.get('piel'))
         elif tipo == 'borra' and self.carpeta and isinstance(m.get('rutas'), list):
             for rel in filter(segura, m['rutas']):
                 (self.carpeta / rel).unlink(missing_ok=True)
