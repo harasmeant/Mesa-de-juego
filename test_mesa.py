@@ -254,10 +254,10 @@ def test_bags_say_what_each_one_carries():
 def test_character_look_from_class_species_and_master():
     from mesa import look, stat_table
     brenna = '# Brenna\n\n**Clase y nivel:** Guerrera 3 · **Especie:** Elfa\n\n## Historia\nBruja no.'
-    assert look(brenna, {}) == {'color': '#b5493c', 'adornos': ['rombo', 'greca', 'hoja'], 'retrato': ''}  # la historia no cuenta
+    assert look(brenna, {}) == {'color': '#b5493c', 'adornos': ['rombo', 'greca', 'hoja'], 'retrato': '', 'dado': None}  # la historia no cuenta
     assert look(brenna, {'color': '#123456', 'retrato': 'imagenes/b.png'})['color'] == '#123456'  # manda el máster
     assert look('*El Señor de las Velas Ahogadas · patrón de brujos*', {})['color'] == '#4f9e9a'  # criatura antes que clase
-    assert look('Un tabernero', {}) == {'color': '', 'adornos': [], 'retrato': ''}
+    assert look('Un tabernero', {}) == {'color': '', 'adornos': [], 'retrato': '', 'dado': None}
     text, stats = stat_table('Antes\n| FUE | DES | CON |\n|:-:|:-:|:-:|\n| 16 (+3) | 12 (+1) | 8 (−1) |\nDespués')
     assert text == 'Antes\nDespués' and stats == [('FUE', '16 (+3)'), ('DES', '12 (+1)'), ('CON', '8 (−1)')]
     assert stat_table('| Arma | +5 |\n|-|-|\n| x | y |') == ('| Arma | +5 |\n|-|-|\n| x | y |', [])
@@ -318,8 +318,8 @@ def test_player_mirror_follows_master():
         client.pide({'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
         assert wait(lambda: asked) and asked[0] == ('Ana', {'tipo': 'recurso', 'nombre': 'Maná', 'valor': 3})
         server.difunde({'tipo': 'dado', 'quien': 'personajes/Elfa.md', 'caras': 20, 'tiradas': [17], 'total': 20,
-                        'texto': 'Ana tira 1d20+3: 17 +3 = 20'})
-        assert wait(lambda: rolled) and rolled[0] == ('personajes/Elfa.md', 20, [17], 20)
+                        'texto': 'Ana tira 1d20+3: 17 +3 = 20', 'piel': {'nombre': 'Oro'}})
+        assert wait(lambda: rolled) and rolled[0] == ('personajes/Elfa.md', 20, [17], 20, {'nombre': 'Oro'})  # la piel viaja
         project.char_state('personajes/Elfa.md')['pg'] = 3  # cambio en vivo
         project.note_view['Pista'] = []  # el máster deja de enseñarla
         server.publicar(project.folder, lambda u: vista(project, image, 'personajes/Elfa.md', True, u), project.players)
@@ -414,6 +414,18 @@ def test_table_code_names_and_session_key():
         app.processEvents()
 
 
+def test_dice_skins_load_and_reject_bad_colors():
+    from mesa import load_skins, skin_ok
+    skins = load_skins()
+    assert {'Clásico', 'Oro', 'Obsidiana'} <= skins.keys() and 'Mi dado' not in skins  # la plantilla no sale
+    assert all(skin_ok(s) == s for s in skins.values())
+    good = {'nombre': ' Mi  dado ', 'relleno': '#112233', 'relleno2': '', 'borde': '#ffffff', 'numero': '#000000', 'grosor': 3}
+    assert skin_ok(good)['nombre'] == 'Mi dado'
+    for bad in ({'relleno': 'red'}, {'relleno2': '#12'}, {'grosor': 9}, {'grosor': True}, {'borde': '#fff; x'}):
+        assert skin_ok(good | bad) is None
+    assert skin_ok('Oro') is None
+
+
 if __name__ == '__main__':
     test_prompt_follows_sliders()
     test_project_roundtrip_and_unique_imports()
@@ -438,4 +450,5 @@ if __name__ == '__main__':
     test_character_look_from_class_species_and_master()
     test_player_mirror_follows_master()
     test_table_code_names_and_session_key()
+    test_dice_skins_load_and_reject_bad_colors()
     print('ok')

@@ -1890,6 +1890,7 @@ class Mesa(QMainWindow):
         self.dice_box = box
         self.skins = load_skins()
         self.dice_skin = QComboBox(focusPolicy=Qt.FocusPolicy.NoFocus, toolTip='Piel de tus dados (recursos/dados)')
+        self.dice_skin.setIconSize(QSize(28, 28))
         for name, skin in self.skins.items():
             self.dice_skin.addItem(skin_icon(skin, self.colors), name)
         self.dice_skin.setCurrentText(QSettings('mesa-de-juego', 'mesa').value('dado', 'Clásico'))

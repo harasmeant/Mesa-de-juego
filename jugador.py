@@ -4,7 +4,7 @@ El espejo de cada partida se guarda en Partidas/<partida>.mesa; sus notas, en mi
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QWidget)
 
 from marco import attach_frame
-from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, show_sheet, paint_backdrop,
+from mesa import (ATTACK, DICE, load_skins, skin_icon, skin_ok, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, show_sheet, paint_backdrop,
                   panel, parse_dice, write_atomic)
 from red import Cliente, descodifica
 
@@ -212,10 +212,29 @@ class Jugador(QMainWindow):
             button = QPushButton(f'd{sides}')
             button.clicked.connect(lambda _=False, n=sides: self.roll_dice(n))
             grid.addWidget(button, 1 + k // 4, k % 4)
+        self.skins = load_skins()
+        self.dice_skin = QComboBox(toolTip='Piel de tus dados: la ven todos (añade las tuyas en recursos/dados)')
+        self.dice_skin.setIconSize(QSize(28, 28))
+        for name, skin in self.skins.items():
+            self.dice_skin.addItem(skin_icon(skin, self.colors), name)
+        self.dice_skin.setCurrentText(QSettings('mesa-de-juego', 'jugador').value('dado', 'Clásico'))
+        self.dice_skin.currentTextChanged.connect(self.choose_skin)
+        grid.addWidget(QLabel('Mis dados'), 4, 0)
+        grid.addWidget(self.dice_skin, 4, 1, 1, 3)
         lay.addWidget(self.actions)
         self.sheet = QTextBrowser(openLinks=False)
         lay.addWidget(self.sheet, 1)
         return box
+
+    def choose_skin(self, name):
+        QSettings('mesa-de-juego', 'jugador').setValue('dado', name)
+        self.send_skin()
+
+    def send_skin(self):
+        """Al máster, si su mesa no tiene ya la piel que elegiste (también al entrar en otra mesa)."""
+        skin, v = self.skins.get(self.dice_skin.currentText()), self.vista
+        if skin and v and v['mio'] and v.get('aspecto', {}).get(v['mio'], {}).get('dado') != skin:
+            self.client.pide({'tipo': 'piel', 'piel': skin})
 
     def roll_dice(self, sides):
         mod = self.dice_mod.value()
@@ -274,8 +293,8 @@ class Jugador(QMainWindow):
         if ok and text.strip():
             self.client.pide({'tipo': 'listo', 'texto': text.strip()})
 
-    def dado(self, quien, caras, tiradas, total):
-        self.board.effects.throw(quien, caras, tiradas, str(total))
+    def dado(self, quien, caras, tiradas, total, piel=None):
+        self.board.effects.throw(quien, caras, tiradas, str(total), skin_ok(piel))
 
     def ask_rest(self, kind):
         self.client.pide({'tipo': 'descanso', 'cual': kind})
@@ -436,6 +455,7 @@ class Jugador(QMainWindow):
         self.refresh_notes()
         self.show_sheet()
         self.animate(changes(old, vista, vista['mio']) if old else [])
+        self.send_skin()
 
     def animate(self, found):
         """Cada cosa que hace el máster sale con su animación: daño, curación, estados, flechas y turno."""

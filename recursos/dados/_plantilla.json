@@ -1,0 +1,14 @@
+{
+  "_como": "Copia este archivo, cámbiale el nombre (sin _ delante) y los colores. Sale en «Mis dados» al abrir la app.",
+  "nombre": "Mi dado",
+  "_relleno": "Color de la cara, en #rrggbb.",
+  "relleno": "#d0a0ff",
+  "_relleno2": "Segundo color para un degradado de arriba a abajo; vacío = color liso.",
+  "relleno2": "#6a2fa0",
+  "_borde": "Color del canto.",
+  "borde": "#ffffff",
+  "_numero": "Color del número.",
+  "numero": "#ffffff",
+  "_grosor": "Grosor del canto, de 0 a 6.",
+  "grosor": 2
+}
