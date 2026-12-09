@@ -303,7 +303,7 @@ def test_player_mirror_follows_master():
 
         wrong = Cliente(Path(tmp) / 'mal', lambda *a: seen.append(a), notes.append)
         wrong.conectar('127.0.0.1', 'Ana', 'otra', server.tcp.serverPort())
-        assert wait(lambda: any('incorrectos' in n for n in notes)) and not seen
+        assert wait(lambda: any('Contraseña incorrecta' in n for n in notes)) and not seen
         rolled = []
         client = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append, lambda *a: rolled.append(a))
         client.conectar('127.0.0.1', 'Ana', 'secreto', server.tcp.serverPort())
@@ -336,6 +336,70 @@ def test_player_mirror_follows_master():
         app.processEvents()
 
 
+def test_table_code_names_and_session_key():
+    """Código de la mesa, lista de nombres, mesa equivocada y la llave de «recordar en este ordenador»."""
+    from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from red import Cliente, Servidor, cifra, codigo, descodifica, vista
+    code = codigo('100.101.7.42', 47470, '0badc0de')
+    assert code.startswith('MESA-') and descodifica(code) == ('100.101.7.42', 47470, '0badc0de')
+    assert descodifica(code.lower().replace('-', ' ').replace('0', 'o')) == descodifica(code)  # O por 0, sin guiones
+    assert descodifica('192.168.1.5') == ('192.168.1.5', 47470, '')
+    for bad in (code[:-1] + ('Z' if code[-1] != 'Z' else 'Y'), code[:-3], 'hola'):
+        try:
+            descodifica(bad)
+            assert False, bad
+        except ValueError:
+            pass
+    app = QCoreApplication.instance() or QCoreApplication([])
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Project.create(Path(tmp) / 'master' / 'Sesion.mesa')
+        project.players = {'Ana': cifra('secreto'), 'Luis': cifra('otro')}
+        project.save()
+        assert Project(project.folder).ident == project.ident  # el identificador no cambia al reabrir
+        server, saved = Servidor(lambda t: None, lambda *a: None), []
+        server.al_recordar = lambda: saved.append(True)
+        assert server.escuchar(0)
+        server.publicar(project.folder, lambda u: vista(project, '', None, False, u), project.players, project.ident, project.keys)
+        port = server.tcp.serverPort()
+
+        def wait(check):
+            loop = QEventLoop()
+            timer = QTimer(interval=10)
+            timer.timeout.connect(lambda: check() and loop.quit())
+            timer.start()
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            return check()
+
+        seen, notes, names, keys, fails = [], [], [], [], []
+        client = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append)
+        client.al_nombres = lambda partida, nombres: names.append((partida, nombres))
+        client.al_llave, client.al_fallo = keys.append, lambda texto, motivo: fails.append(motivo)
+        client.mira('127.0.0.1', port, 'ffffffff')  # el código de otra mesa
+        assert wait(lambda: fails) and fails[-1] == 'mesa' and not names
+        client.mira('127.0.0.1', port, project.ident)
+        assert wait(lambda: names) and names[-1] == ('Sesion', ['Ana', 'Luis'])
+        client.entra('127.0.0.1', port, project.ident, 'Ana', 'secreto', True)  # por la misma conexión
+        assert wait(lambda: seen) and keys and saved and len(project.keys['Ana']) == 1
+        assert keys[0] not in str(project.keys)  # en el .mesa, solo su huella
+        client.sock.abort()
+        assert wait(lambda: not server.nombres())
+        seen.clear()
+        again = Cliente(Path(tmp) / 'jugador', lambda *a: seen.append(a), notes.append)
+        again.al_fallo = lambda texto, motivo: fails.append(motivo)
+        again.conectar('127.0.0.1', 'Ana', '', port, project.ident, llave=keys[0])  # la próxima vez, sin contraseña
+        assert wait(lambda: seen) and server.nombres() == ['Ana']
+        project.keys.pop('Ana')  # le cambian la contraseña: las llaves dejan de valer
+        server.echa('Ana', 'fuera')
+        assert wait(lambda: not server.nombres())
+        again.conectar('127.0.0.1', 'Ana', '', port, project.ident, llave=keys[0])
+        assert wait(lambda: fails[-1] == 'llave')
+        again.conectar('127.0.0.1', 'Nadie', 'x', port, project.ident)
+        assert wait(lambda: fails[-1] == 'nombre')
+        server.cerrar()
+        app.processEvents()
+
+
 if __name__ == '__main__':
     test_prompt_follows_sliders()
     test_project_roundtrip_and_unique_imports()
@@ -359,4 +423,5 @@ if __name__ == '__main__':
     test_bags_say_what_each_one_carries()
     test_character_look_from_class_species_and_master()
     test_player_mirror_follows_master()
+    test_table_code_names_and_session_key()
     print('ok')

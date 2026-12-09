@@ -1,11 +1,12 @@
 """App del jugador: se conecta a la mesa del máster. Tres columnas: sus notas (y las que le enseña el máster),
 el mapa en vivo (escena y mesa de personajes) y su ficha con los recursos que gasta y los descansos.
 El espejo de cada partida se guarda en Partidas/<partida>.mesa; sus notas, en mis-notas/ dentro (el máster no las ve)."""
+import json
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QTextBrowser, QWidget)
@@ -13,9 +14,25 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
 from marco import attach_frame
 from mesa import (ATTACK, DICE, GOLD, HEAL, PROJECTS, Board, Project, Stage, attacks, changes, inventory, linkify, show_sheet, paint_backdrop,
                   panel, parse_dice, write_atomic)
-from red import PUERTO, Cliente
+from red import Cliente, descodifica
 
 MIRRORS = PROJECTS / 'Partidas'
+
+
+def mis_mesas():
+    """Mesas a las que se ha unido este ordenador: [{codigo, mesa, partida, usuario, llave}], la última primero."""
+    try:
+        data = json.loads(QSettings('mesa-de-juego', 'jugador').value('mesas', '[]'))
+    except (TypeError, ValueError):
+        data = []
+    return [e for e in data if isinstance(e, dict) and isinstance(e.get('codigo'), str) and isinstance(e.get('usuario'), str)] \
+        if isinstance(data, list) else []
+
+
+def guarda_mesa(entry, keep=True):
+    """La pone la primera (o la quita con keep=False). Una por mesa y nombre: un código nuevo sustituye al viejo."""
+    rest = [e for e in mis_mesas() if (e.get('mesa'), e['usuario']) != (entry.get('mesa'), entry['usuario'])]
+    QSettings('mesa-de-juego', 'jugador').setValue('mesas', json.dumps(([entry] if keep else []) + rest, ensure_ascii=False))
 
 
 class Jugador(QMainWindow):
@@ -34,8 +51,8 @@ class Jugador(QMainWindow):
         row.addWidget(self.build_sheet())
         top = QHBoxLayout()
         self.status = QLabel('Sin conectar', wordWrap=True)
-        again = QPushButton('Conectar…')
-        again.clicked.connect(self.conectar)
+        again = QPushButton('Unirse a una mesa…')
+        again.clicked.connect(lambda: self.conectar())
         top.addWidget(self.status, 1)
         top.addWidget(again)
         lay.addLayout(top)
@@ -55,7 +72,10 @@ class Jugador(QMainWindow):
         self.setCentralWidget(central)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
         self.setContentsMargins(24, 22, 24, 24)
-        self.client = Cliente(MIRRORS, self.ver, self.status.setText, self.dado)
+        self.joining, self.join_status = None, None  # la mesa a la que se está entrando (se guarda al entrar)
+        self.client = Cliente(MIRRORS, self.ver, self.avisar, self.dado)
+        self.client.al_llave = lambda llave: self.joining and self.joining.update(llave=llave)
+        self.client.al_fallo = self.fallo
 
     # ---------- notas: las suyas (se escriben) y las que el máster enseña (solo leer) ----------
 
@@ -300,29 +320,101 @@ class Jugador(QMainWindow):
     def paintEvent(self, event):
         paint_backdrop(self)
 
-    def conectar(self):
-        """Dirección del máster (su IP de Tailscale o la de casa), y el usuario y la contraseña que te dio."""
-        settings = QSettings('mesa-de-juego', 'jugador')
-        dialog = QDialog(self, windowTitle='Unirse a una partida')
+    def avisar(self, text):
+        self.status.setText(text)
+        if self.join_status:
+            self.join_status.setText(text)
+
+    def fallo(self, text, motivo):
+        """No nos deja entrar: con la contraseña o la llave mal, otra vez la ventana de unirse, con el código puesto."""
+        if motivo == 'llave' and self.joining:
+            guarda_mesa(self.joining | {'llave': ''})  # esa llave ya no sirve
+        if motivo in ('clave', 'llave', 'nombre') and self.joining and not self.join_status:
+            entry = self.joining
+            QTimer.singleShot(0, lambda: self.conectar(entry['codigo'], entry['usuario'], text))
+
+    def conectar(self, code='', usuario='', aviso=''):
+        """Unirse a una mesa: el código que pasa el máster, tu nombre en esa mesa y tu contraseña."""
+        dialog = QDialog(self, windowTitle='Unirse a una mesa')
+        dialog.setMinimumWidth(520)
         form = QFormLayout(dialog)
-        host = QLineEdit(settings.value('host', ''), placeholderText='100.x.y.z o 192.168.…')
-        nombre = QLineEdit(settings.value('usuario', ''))
-        clave = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
-        form.addRow('Máster:', host)
-        form.addRow('Usuario:', nombre)
-        form.addRow('Contraseña:', clave)
+        field = QLineEdit(code, placeholderText='MESA-XXXXXX-XXXXXX-XXXXXX')
+        find = QPushButton('Buscar la mesa')
+        row = QHBoxLayout()
+        row.addWidget(field, 1)
+        row.addWidget(find)
+        form.addRow('Código:', row)
+        status = QLabel(aviso or 'Pon el código que te ha pasado el máster.', wordWrap=True, objectName='muted')
+        form.addRow(status)
+        who = QComboBox(enabled=False)
+        password = QLineEdit(echoMode=QLineEdit.EchoMode.Password, enabled=False)
+        remember = QCheckBox('Recordar en este ordenador (no guarda la contraseña)', checked=True)
+        form.addRow('Tu nombre:', who)
+        form.addRow('Contraseña:', password)
+        form.addRow(remember)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        enter = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        enter.setText('Entrar')
+        enter.setEnabled(False)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted or not host.text().strip():
+        target = {}
+
+        def look():
+            try:
+                host, port, mesa = descodifica(field.text())
+            except ValueError as error:
+                status.setText(f'Ese código no vale ({error}): revísalo.')
+                return
+            target.update(host=host, port=port, mesa=mesa, codigo=field.text().strip().upper())
+            enter.setEnabled(False)
+            self.client.mira(host, port, mesa)
+
+        def names(partida, nombres):
+            target['partida'] = partida
+            status.setText(f'Mesa «{partida}». Elige tu nombre y pon tu contraseña.' if nombres
+                           else f'Mesa «{partida}», pero el máster aún no ha creado jugadores.')
+            who.clear()
+            who.addItems(nombres)
+            who.setCurrentText(usuario)
+            for widget in (who, password, enter):
+                widget.setEnabled(bool(nombres))
+            password.setFocus()
+
+        field.returnPressed.connect(look)
+        find.clicked.connect(look)
+        self.client.al_nombres, self.join_status = names, status
+        if code:
+            QTimer.singleShot(0, look)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted and who.currentText()
+        self.client.al_nombres, self.join_status = (lambda *a: None), None
+        if not accepted:
+            if self.client.hola.get('tipo') == 'quien':
+                self.client.sock.abort()  # solo estábamos mirando
             return
-        settings.setValue('host', host.text().strip())
-        settings.setValue('usuario', nombre.text().strip())
-        address, _, port = host.text().strip().partition(':')  # «ip:puerto» si el máster cambió el puerto
-        self.client.conectar(address, nombre.text().strip(), clave.text(), int(port) if port.isdigit() else PUERTO)
+        self.joining = {'codigo': target['codigo'], 'mesa': target['mesa'], 'partida': target.get('partida', ''),
+                        'usuario': who.currentText(), 'llave': ''}
+        self.client.entra(target['host'], target['port'], target['mesa'], who.currentText(), password.text(),
+                          remember.isChecked())
+
+    def entrar(self, entry):
+        """Una de «Mis mesas»: con su llave, directo; sin llave, la ventana de unirse con el código y el nombre puestos."""
+        try:
+            host, port, mesa = descodifica(entry['codigo'])
+        except ValueError:
+            self.conectar()
+            return
+        if not entry.get('llave'):
+            self.conectar(entry['codigo'], entry['usuario'])
+            return
+        self.joining = dict(entry)
+        self.client.conectar(host, entry['usuario'], '', port, mesa, llave=entry['llave'])
 
     def ver(self, carpeta, vista):
+        if self.joining:  # dentro: a «Mis mesas» (con su llave si la pidió)
+            guarda_mesa(self.joining | {'partida': carpeta.stem})
+            self.joining = None
         old = self.vista if self.carpeta == carpeta else None
         self.carpeta, self.vista = carpeta, vista
         self.new_button.setEnabled(True)

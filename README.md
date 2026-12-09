@@ -23,12 +23,15 @@ python3 test_mesa.py                    # pruebas
 
 ## Jugar en red (app del jugador)
 
-Cada jugador tiene la app y ve en vivo, en su ordenador, la escena y la mesa de personajes del máster (de momento solo mirar).
+Cada jugador tiene la app y ve en vivo, en su ordenador, la escena y la mesa de personajes del máster, y desde ella tira dados, ataca y gasta sus recursos.
+
+Al abrir la app sale la **pantalla de inicio** con dos puertas: **Administrar una mesa** (eres el máster: tus partidas de este ordenador, «Abrir otra…» y «Nueva…»; si la mesa tiene contraseña de máster, la pide) y **Unirse a una mesa** (eres jugador: «Con un código…» y la lista de «Mis mesas» para volver con un clic).
 
 ![Cómo se juega en red: el máster filtra la partida y cada jugador recibe por Tailscale solo lo que se le enseña](docs/diagrama-red.png)
 
-- **Máster**: Partida → Jugadores… crea una cuenta (usuario y contraseña) para cada jugador; Partida → Abrir a jugadores enseña las direcciones a las que conectarse. Partida → Contraseña de máster protege la partida al abrirla como máster.
-- **Jugador**: `python3 mesa.py --jugador` (o Partida → Unirse a una partida), con la dirección del máster, su usuario y su contraseña. A distancia, con [Tailscale](https://tailscale.com): paso a paso en la [guía de Tailscale](GUIA-TAILSCALE.md), también en Ayuda → Cómo jugar a distancia. Se usa la IP del máster que empieza por `100.`; en la misma wifi vale la de casa. Puerto 47470.
+- **Máster**: Partida → Jugadores… enseña el **código de la mesa** (`MESA-XXXXXX-XXXXXX-XXXXXX`, con «Copiar») y una fila por jugador: su nombre en esta mesa, el personaje que lleva, «Contraseña…» y «Quitar». Partida → Abrir a jugadores abre la mesa. Partida → Contraseña de máster protege la partida al administrarla.
+- **Código**: lleva la dirección del máster (elige la de Tailscale, que empieza por `100.`, para jugar a distancia; en la misma wifi vale la de casa), el puerto 47470 y qué mesa es. No es secreto: sin el nombre y la contraseña no se entra. Si el máster tiene abierta otra partida, el jugador lo sabe en vez de entrar en la que no es.
+- **Jugador**: «Unirse a una mesa» → pone el código, elige su nombre de la lista de jugadores de esa mesa y pone su contraseña. Con «Recordar en este ordenador» el máster le da una llave (no se guarda la contraseña) y la próxima vez basta un clic en «Mis mesas». Si el máster le cambia la contraseña o le quita la cuenta, la llave deja de valer. También `python3 mesa.py --jugador`. A distancia, con [Tailscale](https://tailscale.com): paso a paso en la [guía de Tailscale](GUIA-TAILSCALE.md), también en Ayuda → Cómo jugar a distancia.
 - **Qué ve cada jugador**: la escena y la mesa de personajes; en la ficha de un personaje, el botón **Jugadores** dice quién lo lleva (ese jugador ve siempre su ficha) y quién más ve la ficha entera; en las notas, **Mostrar** dice a quién se enseña cada una («Todos» o jugadores sueltos).
 - **Ramas (relaciones)**: un jugador ve las ramas de su ficha y de las fichas que le enseñas. Para enseñar una relación suelta sin enseñar la ficha, usa el botón Jugadores de la ficha → «Ramas que ven aparte».
 - **Pantalla del jugador**: a la izquierda sus notas (en `mis-notas/`, el máster no las ve) y las que el máster le enseña; en el centro el mapa en vivo; a la derecha su ficha con los recursos y los botones de descanso corto y largo (el máster los permite o no).

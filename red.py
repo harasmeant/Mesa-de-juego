@@ -2,14 +2,18 @@
 
 Un mensaje JSON por línea. El .mesa del máster manda: el espejo del jugador es un .mesa normal (se abre con
 Project) con solo lo visible, y nada de lo que manda un jugador se escribe en el del máster.
-Cada jugador entra con su usuario y contraseña (las cuentas las crea el máster en su .mesa).
-Conversación: jugador «hola» (usuario, clave) → máster «partida» (nombre) → jugador «tengo» ({ruta: sha256} de su
+Cada jugador entra con el código de la mesa, su nombre en esa mesa y su contraseña (las cuentas las crea el máster en
+su .mesa); con «recordar», el máster le da una llave para la próxima vez.
+Conversación: jugador «quien» (mesa del código) → máster «jugadores» (nombres de la mesa) → jugador «hola» (usuario,
+clave o llave) → máster «llave» si pidió recordar y «partida» (nombre) → jugador «tengo» ({ruta: sha256} de su
 espejo) → máster los «archivo» que le faltan o han cambiado, «borra» lo que ya no puede ver, y la «vista»; luego, una «vista» nueva en cada cambio."""
 import base64
 import hashlib
 import hmac
 import json
 import os
+import re
+import zlib
 from pathlib import Path, PurePosixPath
 
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkInterface, QTcpServer, QTcpSocket
@@ -41,6 +45,43 @@ def comprueba(clave, guardada):
         return hmac.compare_digest(cifra(clave, guardada.split('$')[0]), guardada)
     except ValueError:  # sal que no es hexadecimal
         return False
+
+
+ALFABETO = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'  # Crockford: sin I, L, O ni U, que se confunden
+
+
+def codigo(ip, puerto, mesa):
+    """Código de la mesa: MESA-XXXXXX-XXXXXX-XXXXXX. Lleva la IPv4 del máster, el puerto y el identificador de la
+    mesa (8 cifras hex), más un byte de control para pillar erratas. No es secreto: solo dice dónde está la mesa."""
+    datos = bytes(map(int, ip.split('.'))) + puerto.to_bytes(2, 'big') + bytes.fromhex(mesa)
+    datos += bytes([zlib.crc32(datos) & 0xFF])
+    n = int.from_bytes(datos, 'big')
+    letras = ''.join(ALFABETO[(n >> 5 * i) & 31] for i in reversed(range(18)))
+    return 'MESA-' + '-'.join(letras[i:i + 6] for i in (0, 6, 12))
+
+
+def descodifica(texto):
+    """Código → (ip, puerto, mesa). Da igual mayúsculas, espacios y guiones; O vale 0, I y L valen 1.
+    También vale una dirección suelta («100.64.0.7» o «192.168.1.5:47470»): mesa ''. ValueError si no es nada de eso."""
+    suelta = re.fullmatch(r'\s*(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?\s*', texto)
+    if suelta:
+        return suelta.group(1), int(suelta.group(2) or PUERTO), ''
+    letras = re.sub(r'[\s-]', '', texto.upper()).translate(str.maketrans('OIL', '011'))
+    letras = letras[4:] if len(letras) == 22 and letras.startswith('MESA') else letras
+    if len(letras) != 18 or any(c not in ALFABETO for c in letras):
+        raise ValueError('código incompleto')
+    n = 0
+    for c in letras:
+        n = n * 32 + ALFABETO.index(c)
+    datos = n.to_bytes(12, 'big')[1:]  # 18 letras = 90 bits: los 2 de más van a cero
+    if n >> 88 or zlib.crc32(datos[:10]) & 0xFF != datos[10]:
+        raise ValueError('código con una errata')
+    return '.'.join(map(str, datos[:4])), int.from_bytes(datos[4:6], 'big'), datos[6:10].hex()
+
+
+def huella(llave):
+    """Las llaves de sesión son aleatorias y largas: basta un sha256 (no hace falta pbkdf2)."""
+    return hashlib.sha256(llave.encode()).hexdigest() if isinstance(llave, str) else ''
 
 
 def sha(path):
@@ -131,6 +172,8 @@ class Servidor:
     def __init__(self, avisar, pedir):
         self.avisar, self.pedir, self.cuentas = avisar, pedir, {}
         self.carpeta = self.vista_de = None
+        self.mesa, self.llaves = '', {}  # identificador de la mesa abierta y {usuario: [huellas de llaves]}
+        self.al_recordar = lambda: None  # hay una llave nueva: el máster guarda la partida
         self.clientes = {}  # socket → {'nombre': None hasta dar la clave, 'buf', 'tiene': None hasta «tengo»}
         self.hashes = {}  # ruta → (mtime, tamaño, sha256): no releer la imagen en cada cambio de vida
         self.tcp = QTcpServer()
@@ -172,17 +215,44 @@ class Servidor:
         for m in mensajes:
             self.atiende(s, c, m)
 
+    def entrada(self, m):
+        """Por qué no puede entrar (texto, motivo) o None si puede: mesa del código, usuario y clave o llave."""
+        if m.get('mesa') and m.get('mesa') != self.mesa:
+            return 'Esa mesa no está abierta ahora: el máster tiene otra partida abierta, o el código es de otra mesa.', 'mesa'
+        usuario = m.get('usuario')
+        if not isinstance(usuario, str) or usuario not in self.cuentas:
+            return 'En esta mesa no hay nadie con ese nombre.', 'nombre'
+        if m.get('llave'):
+            if not any(hmac.compare_digest(huella(m['llave']), h) for h in self.llaves.get(usuario, [])):
+                return 'La llave de este ordenador ya no vale: entra otra vez con el código y tu contraseña.', 'llave'
+        elif not comprueba(m.get('clave'), self.cuentas[usuario]):
+            return 'Contraseña incorrecta.', 'clave'
+        if usuario in self.nombres():
+            return f'{usuario} ya está dentro desde otro ordenador.', 'dentro'
+        return None
+
     def atiende(self, s, c, m):
         if c['nombre'] is None:
-            usuario = m.get('usuario')
-            if m.get('tipo') == 'hola' and isinstance(usuario, str) and comprueba(m.get('clave'), self.cuentas.get(usuario)) \
-                    and usuario not in self.nombres():
-                c['nombre'] = usuario
-                self.avisar(f"{c['nombre']} se ha unido")
-                self.presenta(s, c)
-            else:
-                envia(s, {'tipo': 'error', 'texto': 'Usuario o contraseña incorrectos (o ese usuario ya está dentro)'})
+            if m.get('tipo') == 'quien':  # el código: ¿es esta mesa?, ¿quiénes juegan?
+                if m.get('mesa') and m.get('mesa') != self.mesa:
+                    envia(s, {'tipo': 'error', 'motivo': 'mesa', 'texto': self.entrada(m)[0]})
+                    s.disconnectFromHost()
+                elif self.carpeta:
+                    envia(s, {'tipo': 'jugadores', 'partida': self.carpeta.stem, 'nombres': sorted(self.cuentas)})
+                return
+            fallo = self.entrada(m) if m.get('tipo') == 'hola' else ('Primero, hola.', 'hola')
+            if fallo:
+                envia(s, {'tipo': 'error', 'texto': fallo[0], 'motivo': fallo[1]})
                 s.disconnectFromHost()
+                return
+            c['nombre'] = m['usuario']
+            if m.get('recordar') is True:
+                llave = os.urandom(24).hex()
+                self.llaves[c['nombre']] = (self.llaves.get(c['nombre'], []) + [huella(llave)])[-5:]  # 5 ordenadores
+                self.al_recordar()
+                envia(s, {'tipo': 'llave', 'llave': llave})
+            self.avisar(f"{c['nombre']} se ha unido")
+            self.presenta(s, c)
         elif m.get('tipo') == 'tengo' and isinstance(m.get('archivos'), dict):
             c['tiene'] = {k: v for k, v in m['archivos'].items() if isinstance(k, str) and isinstance(v, str)}
             self.envia_vista(s, c)
@@ -206,9 +276,18 @@ class Servidor:
         if self.carpeta:
             envia(s, {'tipo': 'partida', 'nombre': self.carpeta.stem})
 
-    def publicar(self, carpeta, vista_de, cuentas):
+    def echa(self, usuario, texto):
+        """Fuera de la mesa (le han cambiado la contraseña o quitado la cuenta)."""
+        for s, c in list(self.clientes.items()):
+            if c['nombre'] == usuario:
+                envia(s, {'tipo': 'error', 'texto': texto})
+                s.disconnectFromHost()
+                c['nombre'] = c['tiene'] = None  # hasta que se cierre, no recibe nada más
+
+    def publicar(self, carpeta, vista_de, cuentas, mesa='', llaves=None):
         otra = carpeta != self.carpeta
-        self.carpeta, self.vista_de, self.cuentas = carpeta, vista_de, cuentas
+        self.carpeta, self.vista_de, self.cuentas, self.mesa = carpeta, vista_de, cuentas, mesa
+        self.llaves = llaves if llaves is not None else {}
         for s, c in list(self.clientes.items()):
             if c['nombre'] and c['nombre'] not in cuentas:  # el máster le quitó la cuenta, o cambió de partida
                 envia(s, {'tipo': 'error', 'texto': 'Ya no tienes cuenta en esta partida'})
@@ -254,16 +333,37 @@ class Cliente:
     def __init__(self, raiz, al_ver, avisar, al_dado=lambda *a: None):
         self.raiz, self.al_ver, self.avisar, self.al_dado = Path(raiz), al_ver, avisar, al_dado
         self.carpeta, self.buf, self.hola = None, bytearray(), {}
+        self.al_nombres = lambda partida, nombres: None  # respuesta a mira(): los jugadores de esa mesa
+        self.al_llave = lambda llave: None  # el máster nos recuerda: guardar la llave para la próxima vez
+        self.al_fallo = lambda texto, motivo: None  # no nos deja entrar (motivo: mesa, nombre, clave, llave, dentro)
         self.sock = QTcpSocket()
         self.sock.connected.connect(lambda: envia(self.sock, self.hola))
         self.sock.readyRead.connect(self.lee)
         self.sock.disconnected.connect(lambda: self.avisar('Desconectado del máster'))
         self.sock.errorOccurred.connect(lambda _: self.avisar(f'Sin conexión: {self.sock.errorString()}'))
 
-    def conectar(self, host, usuario, clave, puerto=PUERTO):
+    def conectar(self, host, usuario, clave, puerto=PUERTO, mesa='', llave='', recordar=False):
+        """Entrar: con la contraseña (y recordar: pedir una llave) o con la llave que se guardó."""
+        self.hola = {'tipo': 'hola', 'usuario': usuario, 'mesa': mesa, 'recordar': recordar}
+        self.hola |= {'llave': llave} if llave else {'clave': clave}
+        self.abre(host, puerto)
+
+    def mira(self, host, puerto, mesa):
+        """Con el código: preguntar a la mesa quiénes juegan (llega a al_nombres). La conexión sigue abierta."""
+        self.hola = {'tipo': 'quien', 'mesa': mesa}
+        self.abre(host, puerto)
+
+    def entra(self, host, puerto, mesa, usuario, clave, recordar):
+        """Después de mira(): por la misma conexión si sigue abierta; si no, otra vez."""
+        if self.sock.state() == QAbstractSocket.SocketState.ConnectedState and self.hola.get('tipo') == 'quien':
+            self.hola = {'tipo': 'hola', 'usuario': usuario, 'clave': clave, 'mesa': mesa, 'recordar': recordar}
+            envia(self.sock, self.hola)
+        else:
+            self.conectar(host, usuario, clave, puerto, mesa, recordar=recordar)
+
+    def abre(self, host, puerto):
         self.sock.abort()
         self.buf.clear()
-        self.hola = {'tipo': 'hola', 'usuario': usuario, 'clave': clave}
         self.avisar(f'Conectando con {host}…')
         self.sock.connectToHost(host, puerto)
 
@@ -289,6 +389,12 @@ class Cliente:
         tipo = m.get('tipo')
         if tipo in ('error', 'aviso'):
             self.avisar(str(m.get('texto')))
+            if tipo == 'error':
+                self.al_fallo(str(m.get('texto')), str(m.get('motivo', '')))
+        elif tipo == 'jugadores' and isinstance(m.get('nombres'), list):
+            self.al_nombres(str(m.get('partida', '')), [n for n in m['nombres'] if isinstance(n, str)][:100])
+        elif tipo == 'llave' and isinstance(m.get('llave'), str):
+            self.al_llave(m['llave'][:200])
         elif tipo == 'partida':
             nombre = str(m.get('nombre', ''))
             if not nombre or nombre.startswith('.') or Path(nombre).name != nombre:
