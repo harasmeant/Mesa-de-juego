@@ -12,11 +12,11 @@ from mesa import PROJECTS, Project, comprueba, local_tables, paint_backdrop, pan
 
 
 class Inicio(QDialog):
-    def __init__(self, theme):
+    def __init__(self, theme, master=True):
         super().__init__()
         self.colors, self.traits, wallpaper, _ = theme
         self.backdrop, self.backdrop_cache = QPixmap(str(wallpaper)), None
-        self.choice = None
+        self.choice, self.master = None, master
         self.setWindowTitle('Mesa de juego')
         self.resize(980, 600)
         lay = QVBoxLayout(self)
@@ -27,6 +27,7 @@ class Inicio(QDialog):
         lay.addLayout(row, 1)
 
         box, side = panel()
+        box.setVisible(master)  # en Android solo se juega: la tablet no administra mesas
         side.addWidget(QLabel('<span style="font-size: 21px; font-weight: bold">Administrar una mesa</span>'))
         side.addWidget(QLabel('Eres el máster: tus partidas, en este ordenador.', objectName='muted'))
         self.local = QListWidget()
@@ -60,7 +61,7 @@ class Inicio(QDialog):
 
     def fill(self):
         self.local.clear()
-        for folder in local_tables():
+        for folder in local_tables() if self.master else ():
             item = QListWidgetItem(folder.stem + ('' if folder.parent == PROJECTS.resolve() else '   · en otra carpeta'))
             item.setData(Qt.ItemDataRole.UserRole, str(folder))
             item.setToolTip(str(folder))
