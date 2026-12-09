@@ -21,7 +21,7 @@ from urllib.parse import unquote
 
 from PySide6.QtCore import (QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation)
-from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
+from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
                            QPalette, QIntValidator, QKeySequence, QPen, QPixmap, QShortcut, QTextBlockFormat, QTextCharFormat,
                            QTextCursor, QTextDocument)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
@@ -271,7 +271,8 @@ def look(text, state):
             color, kinds = tone, list(found)
             break
     kinds += next(([kind] for words, kind in SPECIES if re.search(words, head) and kind not in kinds), [])
-    return {'color': state.get('color') or color, 'adornos': kinds, 'retrato': state.get('retrato', '')}
+    return {'color': state.get('color') or color, 'adornos': kinds, 'retrato': state.get('retrato', ''),
+            'dado': state.get('dado')}
 
 
 def with_ornaments(traits, kinds):
@@ -455,6 +456,47 @@ def plain_view(view, markdown):
 
 
 DICE = (4, 6, 8, 10, 12, 20, 100)
+SKINS = HERE / 'recursos' / 'dados'  # pieles de los dados: un .json cada una (ver LEEME.md y _plantilla.json)
+HEX = re.compile(r'^#[0-9a-fA-F]{6}$')
+
+
+def skin_ok(data):
+    """Piel de dado limpia (viene de un archivo o de la red): {nombre, relleno, relleno2, borde, numero, grosor} o None."""
+    if not isinstance(data, dict):
+        return None
+    out = {k: str(data.get(k, '')) for k in ('relleno', 'relleno2', 'borde', 'numero')}
+    grosor = data.get('grosor', 2)
+    if not all(HEX.match(out[k]) for k in ('relleno', 'borde', 'numero')) or (out['relleno2'] and not HEX.match(out['relleno2'])) \
+            or isinstance(grosor, bool) or not isinstance(grosor, (int, float)) or not 0 <= grosor <= 6:
+        return None
+    return out | {'nombre': ' '.join(str(data.get('nombre', '')).split())[:40] or 'Sin nombre', 'grosor': grosor}
+
+
+def load_skins(folder=SKINS):
+    """Las pieles de recursos/dados por nombre; las que empiezan por _ son plantillas y las que fallan no salen."""
+    out = {}
+    for path in sorted(Path(folder).glob('*.json')):
+        try:
+            skin = None if path.name.startswith('_') else skin_ok(json.loads(path.read_text(encoding='utf-8')))
+        except (OSError, ValueError):
+            continue
+        if skin:
+            out[skin['nombre']] = skin
+    return out
+
+
+def skin_icon(skin, colors):
+    """Un d20 parado con la piel, para las listas «Mis dados»."""
+    image = QPixmap(48, 48)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(.7, .7)
+    centre = QPointF(32, 32)
+    paint_die(painter, {'from': centre, 'to': centre, 'sides': 20, 'value': 20, 'crit': None, 'label': '', 'seed': 0,
+                        'skin': skin}, Effects.ROLL, 1, colors)
+    painter.end()
+    return QIcon(image)
 WIKILINK = re.compile(r'\[\[([^\]\n|#]+)(?:#[^\]\n|]*)?(?:\|([^\]\n]*))?\]\]')  # [[Nota]], [[Nota|texto]] (como PrOSperus)
 DICE_EXPR = re.compile(r'^(\d*)d(\d+)([+-]\d+)?$')
 
@@ -823,6 +865,24 @@ class StagePainting:
         # Cambio de escena con fundido: la vieja se va mientras entra la nueva.
         self.fader = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=450)
         self.fader.valueChanged.connect(self.set_fade)
+        self.dice, self.dice_colors, self.clock = [], None, QElapsedTimer()
+        self.clock.start()
+        self.dice_timer = QTimer(self, interval=16)
+        self.dice_timer.timeout.connect(self.dice_tick)
+
+    def throw(self, sides, results, label, colors, skin=None):
+        """Los dados también ruedan sobre la escena, desde el centro, en un lienzo de 1280 × 720
+        que se ajusta a la imagen: salen igual en la vista previa y en el proyector."""
+        self.dice_colors, now = colors, self.clock.elapsed()
+        self.dice += [d | {'t0': now} for d in dice(QPointF(640, 360), 1280, 720, sides, results, label, skin)]
+        self.dice_timer.start()
+
+    def dice_tick(self):
+        life = Effects.ROLL + Effects.HOLD
+        self.dice = [d for d in self.dice if self.clock.elapsed() - d['t0'] < life]
+        if not self.dice:
+            self.dice_timer.stop()
+        self.update()
 
     def set_fade(self, value):
         self.fade = value
@@ -846,6 +906,16 @@ class StagePainting:
                 painter.setOpacity(opacity)
                 painter.drawPixmap(QRect((self.width() - size.width()) // 2, (self.height() - size.height()) // 2,
                                          size.width(), size.height()), pixmap)
+        if self.dice:
+            painter.setOpacity(1)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            scale = min(self.width() / 1280, self.height() / 720)
+            painter.translate((self.width() - 1280 * scale) / 2, (self.height() - 720 * scale) / 2)
+            painter.scale(scale, scale)
+            life, now = Effects.ROLL + Effects.HOLD, self.clock.elapsed()
+            for d in self.dice:
+                t = now - d['t0']
+                paint_die(painter, d, t, min(1.0, (life - t) / 400), self.dice_colors)
 
 
 class Stage(StagePainting, QWidget):
@@ -862,6 +932,50 @@ class Stage(StagePainting, QWidget):
     def fit(self):
         if not self.pixmap.isNull():
             self.setMaximumHeight(max(180, round(self.width() * self.pixmap.height() / self.pixmap.width())))
+
+
+class TableScene(StagePainting, QWidget):
+    """Modo mesa: la escena a pantalla completa en la ventana del máster, que es lo que se proyecta sobre la mesa."""
+
+
+class TableBar(QFrame):
+    """Barra del modo mesa: sale al acercarse al borde de arriba (o al tocar ☰) y se esconde sola a los 4 s."""
+
+    def __init__(self, parent):
+        super().__init__(parent, objectName='tablebar')
+        self.setStyleSheet('QFrame#tablebar { background: rgba(20, 15, 12, 225); border: 1px solid #6b5a48;'
+                           ' border-radius: 12px; } QPushButton, QToolButton { font-size: 17px; min-height: 40px;'
+                           ' padding: 0 12px; } QLabel { font-size: 15px; background: transparent; }')
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(10, 6, 10, 6)
+        self.hint = QLabel()
+        self.hider = QTimer(self, singleShot=True, interval=4000)
+        self.hider.timeout.connect(self.maybe_hide)
+
+    def add(self, text, slot, tip=''):
+        button = QPushButton(text, toolTip=tip)
+        button.clicked.connect(lambda: (slot(), self.wake()))
+        self.row.addWidget(button)
+        return button
+
+    def wake(self, text=None):
+        """Sale (o sigue) unos segundos más; text: un aviso corto en la propia barra."""
+        if text is not None:
+            self.hint.setText(text)
+        parent = self.parentWidget()
+        self.setMaximumWidth(parent.width() - 20)
+        self.adjustSize()
+        self.move((parent.width() - self.width()) // 2, 10)
+        self.show()
+        self.raise_()
+        self.hider.start()
+
+    def maybe_hide(self):
+        if QApplication.activePopupWidget() or self.underMouse():  # con un menú abierto o el ratón encima, no
+            self.hider.start()
+            return
+        self.hint.setText('')
+        self.hide()
 
 
 class Projector(StagePainting, QOpenGLWidget):
@@ -1079,6 +1193,7 @@ class Card(QFrame):
 
 
 ATTACK = QColor('#c8423b')
+SECRET = '#8a5cc7'  # violeta: tirada a escondidas
 BIG_CARD = ('QFrame#card { border-width: 3px; }'
             ' QLabel, QPushButton, QLineEdit, QSpinBox, QToolButton, QProgressBar { font-size: 17px; }'
             ' QLabel#title { font-size: 22px; } QProgressBar { min-height: 30px; } QPushButton { max-width: 48px; }')
@@ -1181,18 +1296,10 @@ class Effects(QWidget):
         card = self.board.cards.get(rel)
         return QPointF(card.geometry().center()) if card else QPointF(self.width() / 2, self.height() / 3)
 
-    def throw(self, rel, sides, results, label, rng=random):
+    def throw(self, rel, sides, results, label, skin=None, rng=random):
         """Un dado por resultado (hasta 6) sale de la tarjeta de rel, bota y se para en su número."""
-        start = self.anchor(rel)
-        for k, value in enumerate(results[:6]):
-            angle, dist = rng.uniform(0, 2 * math.pi), rng.uniform(140, 260)
-            end = start + QPointF(math.cos(angle) * dist, math.sin(angle) * dist)
-            end = QPointF(max(50, min(end.x(), self.width() - 50)), max(50, min(end.y(), self.height() - 50)))
-            crit = None
-            if sides == 20 and len(results) == 1 and value in (1, 20):
-                crit = GOLD if value == 20 else ATTACK
-            self.add({'kind': 'die', 'from': start, 'to': end, 'sides': sides, 'value': value, 'crit': crit,
-                      'label': label if k == 0 else '', 'seed': rng.randrange(1000)}, self.ROLL + self.HOLD)
+        for die in dice(self.anchor(rel), self.width(), self.height(), sides, results, label, skin, rng):
+            self.add(die, self.ROLL + self.HOLD)
 
     def float_text(self, rel, text, color, big=False):
         self.add({'kind': 'text', 'rel': rel, 'text': text, 'color': QColor(color), 'big': big}, 2200 if big else 1600)
@@ -1230,37 +1337,58 @@ class Effects(QWidget):
                 painter.drawText(box, Qt.AlignmentFlag.AlignCenter, item['text'])
                 painter.setOpacity(1)
             elif item['kind'] == 'die':
-                self.paint_die(painter, item, t, fade)
+                paint_die(painter, item, t, fade, colors)
 
-    def paint_die(self, painter, item, t, fade):
-        p = min(1.0, t / self.ROLL)
-        ease = 1 - (1 - p) ** 2
-        pos = item['from'] + (item['to'] - item['from']) * ease - QPointF(0, 110 * bounce(p))
-        rolling = p < 1
-        face = 1 + (t // 70 + item['seed']) % item['sides'] if rolling else item['value']
-        size = 30 * (1.4 if item['crit'] and not rolling else 1)
-        n = CORNERS.get(item['sides'], 6)
-        turn = (1 - p) ** 2 * 900 + (45 if item['sides'] in (8, 10) else 0)
-        shape = QPainterPath()
-        for k in range(n):
-            a = math.radians(turn + 360 * k / n - 90)
-            point = pos + QPointF(math.cos(a) * size, math.sin(a) * size)
-            shape.moveTo(point) if k == 0 else shape.lineTo(point)
-        shape.closeSubpath()
-        colors = self.board.colors
-        painter.setOpacity(fade)
-        painter.fillPath(shape.translated(3, 4), QColor(0, 0, 0, 90))  # sombra
-        painter.fillPath(shape, item['crit'] if item['crit'] and not rolling else QColor(colors.text))
-        painter.strokePath(shape, QPen(QColor(colors.accent), 2))
-        font = painter.font()
-        font.setPointSizeF(16 if size < 40 else 22)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(QColor(colors.base))
-        painter.drawText(QRectF(pos.x() - size, pos.y() - size, 2 * size, 2 * size), Qt.AlignmentFlag.AlignCenter, str(face))
-        if not rolling and item['label']:
-            pill(painter, pos + QPointF(0, size + 22), item['label'], colors)
-        painter.setOpacity(1)
+
+def dice(start, width, height, sides, results, label, skin=None, rng=random):
+    """Dados que salen de start y se paran dentro de width × height: uno por resultado, hasta 6."""
+    out = []
+    for k, value in enumerate(results[:6]):
+        angle, dist = rng.uniform(0, 2 * math.pi), rng.uniform(140, 260)
+        end = start + QPointF(math.cos(angle) * dist, math.sin(angle) * dist)
+        end = QPointF(max(50, min(end.x(), width - 50)), max(50, min(end.y(), height - 50)))
+        crit = None
+        if sides == 20 and len(results) == 1 and value in (1, 20):
+            crit = GOLD if value == 20 else ATTACK
+        out.append({'kind': 'die', 'from': start, 'to': end, 'sides': sides, 'value': value, 'crit': crit,
+                    'label': label if k == 0 else '', 'seed': rng.randrange(1000), 'skin': skin})
+    return out
+
+
+def paint_die(painter, item, t, fade, colors):
+    p = min(1.0, t / Effects.ROLL)
+    ease = 1 - (1 - p) ** 2
+    pos = item['from'] + (item['to'] - item['from']) * ease - QPointF(0, 110 * bounce(p))
+    rolling = p < 1
+    face = 1 + (t // 70 + item['seed']) % item['sides'] if rolling else item['value']
+    size = 30 * (1.4 if item['crit'] and not rolling else 1)
+    n = CORNERS.get(item['sides'], 6)
+    turn = (1 - p) ** 2 * 900 + (45 if item['sides'] in (8, 10) else 0)
+    shape = QPainterPath()
+    for k in range(n):
+        a = math.radians(turn + 360 * k / n - 90)
+        point = pos + QPointF(math.cos(a) * size, math.sin(a) * size)
+        shape.moveTo(point) if k == 0 else shape.lineTo(point)
+    shape.closeSubpath()
+    painter.setOpacity(fade)
+    painter.fillPath(shape.translated(3, 4), QColor(0, 0, 0, 90))  # sombra
+    skin = item.get('skin') or {'relleno': colors.text, 'relleno2': '', 'borde': colors.accent, 'numero': colors.base,
+                                'grosor': 2}
+    fill = QLinearGradient(pos - QPointF(0, size), pos + QPointF(0, size))
+    fill.setColorAt(0, QColor(skin['relleno']))
+    fill.setColorAt(1, QColor(skin['relleno2'] or skin['relleno']))
+    painter.fillPath(shape, QBrush(item['crit']) if item['crit'] and not rolling else QBrush(fill))
+    if skin['grosor']:
+        painter.strokePath(shape, QPen(QColor(skin['borde']), skin['grosor']))
+    font = painter.font()
+    font.setPointSizeF(16 if size < 40 else 22)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor(colors.base if item['crit'] and not rolling else skin['numero']))
+    painter.drawText(QRectF(pos.x() - size, pos.y() - size, 2 * size, 2 * size), Qt.AlignmentFlag.AlignCenter, str(face))
+    if not rolling and item['label']:
+        pill(painter, pos + QPointF(0, size + 22), item['label'], colors)
+    painter.setOpacity(1)
 
 
 def arrowhead(tip, angle, size):
@@ -1686,6 +1814,7 @@ class Mesa(QMainWindow):
         self.subtitles, self.armors, self.popup = {}, {}, None
         self.build_board_page()
         self.build_notes_page()
+        self.build_table_mode()
         self.build_menus()
         self.resizeDocks([self.scenes_dock, self.chars_dock], [300, 430], Qt.Orientation.Horizontal)
         attach_frame(self, lambda: self.colors, lambda: self.traits)
@@ -1758,13 +1887,36 @@ class Mesa(QMainWindow):
             button.clicked.connect(lambda _=False, n=sides: self.roll_dice(n))
             grid.addWidget(button, k // 4, k % 4)
         lay.addLayout(grid)
+        self.dice_box = box
+        self.skins = load_skins()
+        self.dice_skin = QComboBox(focusPolicy=Qt.FocusPolicy.NoFocus, toolTip='Piel de tus dados (recursos/dados)')
+        for name, skin in self.skins.items():
+            self.dice_skin.addItem(skin_icon(skin, self.colors), name)
+        self.dice_skin.setCurrentText(QSettings('mesa-de-juego', 'mesa').value('dado', 'Clásico'))
+        self.dice_skin.currentTextChanged.connect(lambda name: QSettings('mesa-de-juego', 'mesa').setValue('dado', name))
+        lay.addWidget(self.dice_skin)
+        self.dice_secret = QPushButton(checkable=True, focusPolicy=Qt.FocusPolicy.NoFocus, objectName='secret',
+                                       toolTip='Pulsado: la tirada solo la ves tú, sin dados en la escena ni para los jugadores')
+        self.dice_secret.toggled.connect(self.show_secret)
+        lay.addWidget(self.dice_secret)
         self.dice_result = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         self.dice_result.setStyleSheet('font-size: 30px; font-weight: bold;')
         self.dice_detail = QLabel(alignment=Qt.AlignmentFlag.AlignCenter, objectName='muted', wordWrap=True)
         self.dice_history = QListWidget()
         for widget in (self.dice_result, self.dice_detail, self.dice_history):
             lay.addWidget(widget)
+        self.show_secret(False)
         return box
+
+    def show_secret(self, on):
+        """Que se vea de lejos si se tira a escondidas: botón, borde del panel y número en violeta."""
+        self.dice_secret.setText('🤫  A ESCONDIDAS · solo lo ves tú' if on else '👁  A la vista de todos')
+        self.dice_box.setStyleSheet(
+            f'QWidget#dock {{ border: 2px dashed {SECRET}; }}'
+            f'QPushButton#secret {{ background: {SECRET}; color: white; font-weight: bold; border: 1px solid white;'
+            f' border-radius: 6px; padding: 6px; }}'
+            if on else '')
+        self.dice_result.setStyleSheet(f"font-size: 30px; font-weight: bold;{f' color: {SECRET};' if on else ''}")
 
     def roll_dice(self, sides):
         count, mod = self.dice_count.value(), self.dice_mod.value()
@@ -1775,7 +1927,12 @@ class Mesa(QMainWindow):
         detail = ' + '.join(map(str, rolls)) + (f' {mod:+d}' if mod else '')
         self.dice_result.setText(str(total))
         self.dice_detail.setText(f'{name}: {detail}{special}')
+        if self.dice_secret.isChecked():
+            self.dice_history.insertItem(0, f'🤫 {name} → {total}{special}')
+            self.dice_history.item(0).setForeground(QColor(SECRET))
+            return
         self.dice_history.insertItem(0, f'{name} → {total}{special}')
+        self.show_roll(None, sides, rolls, total, f'El máster tira {name}: {detail} = {total}{special}')
         if self.combat:
             self.log(f'Tirada {name}: {detail} = {total}{special}')
 
@@ -2156,10 +2313,12 @@ class Mesa(QMainWindow):
 
     def build_board_page(self):
         """Segunda cara de la ventana: reparto | mapa de personajes con iniciativa y turnos | registro del combate."""
-        QShortcut(QKeySequence('Esc'), self, activated=lambda: self.show_view(0))
+        QShortcut(QKeySequence('Esc'), self,
+                  activated=lambda: self.table_action.setChecked(False) if self.table_action.isChecked() else self.show_view(0))
         center = QWidget()
         row = QHBoxLayout(center)
         roster, lay = panel()
+        self.roster_panel = roster
         roster.setFixedWidth(250)
         self.build_roster(lay)
         board, lay = panel()
@@ -2195,9 +2354,97 @@ class Mesa(QMainWindow):
             self.refresh_note_map()
 
     def toggle_board(self):
+        if self.table_action.isChecked():  # en modo mesa: escena o mesa de personajes, sin salir
+            self.stack.setCurrentIndex(3 if self.stack.currentIndex() == 1 else 1)
+            return
         self.show_view(0 if self.stack.currentIndex() == 1 else 1)
 
+    # ---------- modo mesa: el proyector apunta a la mesa y es la única pantalla ----------
+
+    def build_table_mode(self):
+        self.table_scene = TableScene()
+        self.stack.addWidget(self.table_scene)  # cara 3
+        self.table_bar = TableBar(self)
+        bar = self.table_bar
+        bar.add('◀', self.prev_scene, 'Escena anterior')
+        bar.add('▶', self.next_scene, 'Escena siguiente')
+        self.table_switch = bar.add('Mesa de personajes', self.toggle_board, 'Escena o mesa de personajes (F6)')
+        dice = QToolButton(text='Dados', popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(dice)
+        for sides in DICE:
+            menu.addAction(f'd{sides}', lambda s=sides: (self.announce_roll(None, None, 1, s, 0, f'El máster tira d{s}'),
+                                                       bar.wake()))
+        dice.setMenu(menu)
+        bar.row.addWidget(dice)
+        bar.row.addWidget(bar.hint)
+        bar.add('Salir del modo mesa', lambda: self.table_action.setChecked(False), 'Esc')
+        bar.hide()
+        self.table_handle = QToolButton(self, text='☰', toolTip='Controles del modo mesa')
+        self.table_handle.setStyleSheet('QToolButton { background: rgba(20, 15, 12, 120); color: rgba(255, 255, 255, 140);'
+                                        ' border: none; border-radius: 8px; font-size: 22px; min-width: 44px; min-height: 44px; }')
+        self.table_handle.clicked.connect(lambda: bar.wake())
+        self.table_handle.hide()
+        self.stack.currentChanged.connect(lambda i: self.table_switch.setText('Escena' if i == 1 else 'Mesa de personajes'))
+
+    def set_table_mode(self, on):
+        """Modo mesa: la ventana del máster a pantalla completa en el proyector, sin paneles: la escena o la mesa de
+        personajes, y una barra que sale y se va. Nada secreto se abre encima (fichas y notas no)."""
+        docks = (self.scenes_dock, self.music_dock, self.chars_dock)
+        if on:
+            if self.project_action.isChecked():
+                self.project_action.setChecked(False)  # la ventana del máster ya es lo proyectado
+            self.table_saved = (self.stack.currentIndex(), [d for d in docks if d.isVisible()], self.isMaximized())
+            for widget in (*docks, self.menuBar(), self.statusBar(), self.roster_panel, self._prosperus_frame):
+                widget.hide()
+            self.setContentsMargins(0, 0, 0, 0)  # de borde a borde: es lo que cae sobre la mesa
+            self.stack.setCurrentIndex(3)
+            screen = self.screens.currentText()
+            target = next((sc for sc in QGuiApplication.screens() if sc.name() == screen), None) \
+                if screen != SHARE_WINDOW else None
+            if os.environ.get('SWAYSOCK'):
+                self.showFullScreen()
+                if target:
+                    sway(f'[pid={os.getpid()} title="Mesa de juego$"] move container to output "{target.name()}", fullscreen enable')
+            else:
+                if target:
+                    self.setScreen(target)
+                    self.setGeometry(target.geometry())
+                self.showFullScreen()
+            self.table_handle.move(10, 10)
+            self.table_handle.show()
+            self.table_handle.raise_()
+            self.table_bar.wake('Arriba o ☰: estos botones.')
+            QApplication.instance().installEventFilter(self)
+            return
+        QApplication.instance().removeEventFilter(self)
+        self.table_bar.hide()
+        self.table_handle.hide()
+        index, shown, maximized = getattr(self, 'table_saved', (0, list(docks), True))
+        for widget in (self.menuBar(), self.statusBar(), self.roster_panel, self._prosperus_frame):
+            widget.show()
+        self.setContentsMargins(24, 22, 24, 24)
+        self.showNormal()
+        if maximized:
+            self.showMaximized()
+        self.stack.setCurrentIndex(index if index != 3 else 0)
+        for dock in shown if self.main_view() else []:
+            dock.show()
+        if not self.main_view():
+            self.saved_docks = shown
+
+    def eventFilter(self, obj, event):
+        """En modo mesa, acercarse al borde de arriba saca la barra."""
+        if event.type() in (QEvent.Type.MouseMove, QEvent.Type.TouchBegin) and self.table_action.isChecked():
+            pos = self.mapFromGlobal(QCursor.pos())
+            if 0 <= pos.y() < 70 and self.rect().contains(pos) and not self.table_bar.isVisible():
+                self.table_bar.wake()
+        return False
+
+
     def toggle_notes(self):
+        if self.table_action.isChecked():  # las notas son del máster: en modo mesa se verían proyectadas
+            self.table_bar.wake('El mapa de notas no se abre en modo mesa: se vería proyectado.')
+            return
         self.show_view(0 if self.stack.currentIndex() == 2 else 2)
 
     def build_board(self, lay):
@@ -2285,6 +2532,8 @@ class Mesa(QMainWindow):
         self.set_projecting(False)
         action(view, 'Mesa de personajes', self.toggle_board, 'F6')
         action(view, 'Mapa de notas', self.toggle_notes, 'F7')
+        self.table_action = action(view, 'Modo mesa (el proyector sobre la mesa, sin segunda pantalla)', self.set_table_mode,
+                                   'F8', checkable=True)
         self.board_button.clicked.connect(self.toggle_board)
         self.notes_button.clicked.connect(self.toggle_notes)
         view.addSeparator()
@@ -2364,6 +2613,14 @@ class Mesa(QMainWindow):
             return
         if kind == 'ataque':
             self.player_attack(user, rel, who, message)
+            return
+        if kind == 'piel':  # la piel de sus dados: la ven todos
+            skin = skin_ok(message.get('piel'))
+            if rel and skin:
+                self.project.char_state(rel)['dado'] = skin
+                self.board.looks.setdefault(rel, {})['dado'] = skin
+                self.save()
+                self.share()
             return
         if kind == 'listo':
             text = ' '.join(str(message.get('texto', '')).split())[:200]
@@ -2479,13 +2736,20 @@ class Mesa(QMainWindow):
         special = ' · ¡crítico!' if (count, sides, rolls[0]) == (1, 20, 20) else \
             ' · pifia' if (count, sides, rolls[0]) == (1, 20, 1) else ''
         text = f"{why}: {' + '.join(map(str, rolls))}{f' {mod:+d}' if mod else ''} = {total}{special}"
-        self.board.effects.throw(rel, sides, rolls, str(total))
-        if self.server:
-            self.server.difunde({'tipo': 'dado', 'quien': rel, 'caras': sides, 'tiradas': rolls, 'total': total,
-                                 'texto': text})
+        self.show_roll(rel, sides, rolls, total, text)
         self.dice_history.insertItem(0, text)
         self.log(text)
         return rolls, total
+
+    def show_roll(self, rel, sides, rolls, total, text):
+        """Los dados a la vista de todos: en la mesa, en la escena, en el proyector y en las apps de los jugadores."""
+        skin = self.board.looks.get(rel, {}).get('dado') if rel else self.skins.get(self.dice_skin.currentText())
+        self.board.effects.throw(rel, sides, rolls, str(total), skin)
+        for stage in (self.preview, self.projector, self.table_scene):
+            stage.throw(sides, rolls, str(total), self.board.colors, skin)
+        if self.server:
+            self.server.difunde({'tipo': 'dado', 'quien': rel, 'caras': sides, 'tiradas': rolls, 'total': total,
+                                 'texto': text, 'piel': skin})
 
     def player_attack(self, user, rel, who, message):
         target, bonus, damage = message.get('objetivo'), message.get('bonificador'), message.get('daño', '')
@@ -2827,6 +3091,7 @@ class Mesa(QMainWindow):
         path = self.image_path(scene)
         self.preview.show_image(path)
         self.projector.show_image(path)
+        self.table_scene.show_image(path)
         self.share()
         n = self.slides.count()
         self.counter.setText(f'Escena {self.slides.currentRow() + 1} de {n}' if n else 'Sin escenas: fondo por defecto')
@@ -3142,6 +3407,9 @@ class Mesa(QMainWindow):
 
     def show_popup(self, path):
         """Ficha o nota entera encima de la mesa de personajes o del mapa de notas, sin salir de ellos."""
+        if self.table_action.isChecked():  # en modo mesa se vería proyectado: fichas y notas, fuera del modo mesa
+            self.table_bar.wake('Fichas y notas, fuera del modo mesa: se verían proyectadas.')
+            return
         if self.popup is None:
             self.popup = QDialog(self)
             self.popup.resize(640, 820)
