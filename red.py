@@ -5,7 +5,9 @@ Project) con solo lo visible, y nada de lo que manda un jugador se escribe en el
 Cada jugador entra con el código de la mesa, su nombre en esa mesa y su contraseña (las cuentas las crea el máster en
 su .mesa); con «recordar», el máster le da una llave para la próxima vez.
 Conversación: jugador «quien» (mesa del código) → máster «jugadores» (nombres de la mesa) → jugador «hola» (usuario,
-clave o llave) → máster «llave» si pidió recordar y «partida» (nombre) → jugador «tengo» ({ruta: sha256} de su
+con clave o con llave) → máster «reto» (aleatorio, y la sal de su contraseña) → jugador «prueba» (HMAC del reto con lo
+que sale de su contraseña o su llave: ni la contraseña ni la llave viajan nunca) → máster «recordada» si pidió
+recordar (la llave la calculan los dos) y «partida» (nombre) → jugador «tengo» ({ruta: sha256} de su
 espejo) → máster los «archivo» que le faltan o han cambiado, «borra» lo que ya no puede ver, y la «vista»; luego, una «vista» nueva en cada cambio."""
 import base64
 import hashlib
@@ -13,6 +15,7 @@ import hmac
 import json
 import os
 import re
+import time
 import zlib
 from pathlib import Path, PurePosixPath
 
@@ -32,19 +35,48 @@ def segura(rel):
     return len(parts) >= 2 and parts[0] in CARPETAS and '..' not in parts and not rel.startswith('/')
 
 
-def cifra(clave, sal=None):
-    """Contraseña guardada como «sal$pbkdf2»: en el .mesa nunca va la contraseña tal cual."""
+VUELTAS = 600_000  # PBKDF2-SHA256, lo que recomienda OWASP; las guardadas antes (200 000) siguen valiendo
+MAX_VUELTAS = 5_000_000  # un máster raro no puede dejar colgado al jugador pidiendo vueltas sin fin
+INTENTOS, ESPERA = 5, 60  # tras 5 fallos seguidos con un nombre, un minuto sin poder probar
+
+
+def deriva(clave, sal, vueltas):
+    return hashlib.pbkdf2_hmac('sha256', clave.encode(), bytes.fromhex(sal), vueltas)
+
+
+def cifra(clave, sal=None, vueltas=VUELTAS):
+    """Contraseña guardada como «pbkdf2$vueltas$sal$hash»: en el .mesa nunca va la contraseña tal cual."""
     sal = sal or os.urandom(16).hex()
-    return sal + '$' + hashlib.pbkdf2_hmac('sha256', clave.encode(), bytes.fromhex(sal), 200_000).hex()
+    return f'pbkdf2${vueltas}${sal}$' + deriva(clave, sal, vueltas).hex()
+
+
+def partes(guardada):
+    """(sal, vueltas, hash) de una contraseña guardada, también del formato viejo «sal$hash»; None si no vale."""
+    trozos = guardada.split('$') if isinstance(guardada, str) else []
+    if len(trozos) == 2:
+        trozos = ['pbkdf2', '200000'] + trozos
+    if len(trozos) != 4 or trozos[0] != 'pbkdf2' or not trozos[1].isdigit() or not 0 < int(trozos[1]) <= MAX_VUELTAS:
+        return None
+    try:
+        bytes.fromhex(trozos[2])
+        return trozos[2], int(trozos[1]), bytes.fromhex(trozos[3])
+    except ValueError:
+        return None
 
 
 def comprueba(clave, guardada):
-    if not isinstance(clave, str) or not isinstance(guardada, str) or '$' not in guardada:
-        return False
-    try:
-        return hmac.compare_digest(cifra(clave, guardada.split('$')[0]), guardada)
-    except ValueError:  # sal que no es hexadecimal
-        return False
+    p = partes(guardada)
+    return isinstance(clave, str) and p is not None and hmac.compare_digest(deriva(clave, p[0], p[1]), p[2])
+
+
+def prueba(secreto, reto):
+    """Respuesta al reto del máster: sirve una vez y no deja ver el secreto."""
+    return hmac.new(secreto, bytes.fromhex(reto), hashlib.sha256).hexdigest()
+
+
+def llave_de(secreto, reto):
+    """Llave de «recordar en este ordenador»: la calculan el máster y el jugador por su cuenta; no viaja."""
+    return hmac.new(secreto, bytes.fromhex(reto) + b'llave', hashlib.sha256).hexdigest()
 
 
 ALFABETO = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'  # Crockford: sin I, L, O ni U, que se confunden
@@ -80,7 +112,7 @@ def descodifica(texto):
 
 
 def huella(llave):
-    """Las llaves de sesión son aleatorias y largas: basta un sha256 (no hace falta pbkdf2)."""
+    """Lo que el máster guarda de una llave (es aleatoria y larga: basta un sha256). Es también el secreto del reto."""
     return hashlib.sha256(llave.encode()).hexdigest() if isinstance(llave, str) else ''
 
 
@@ -174,6 +206,7 @@ class Servidor:
         self.carpeta = self.vista_de = None
         self.mesa, self.llaves = '', {}  # identificador de la mesa abierta y {usuario: [huellas de llaves]}
         self.al_recordar = lambda: None  # hay una llave nueva: el máster guarda la partida
+        self.fallos = {}  # usuario → [fallos seguidos, cuándo el primero]: frena a quien prueba contraseñas
         self.clientes = {}  # socket → {'nombre': None hasta dar la clave, 'buf', 'tiene': None hasta «tengo»}
         self.hashes = {}  # ruta → (mtime, tamaño, sha256): no releer la imagen en cada cambio de vida
         self.tcp = QTcpServer()
@@ -216,20 +249,35 @@ class Servidor:
             self.atiende(s, c, m)
 
     def entrada(self, m):
-        """Por qué no puede entrar (texto, motivo) o None si puede: mesa del código, usuario y clave o llave."""
+        """Por qué no puede ni intentarlo (texto, motivo) o None: mesa del código, nombre, si ya está dentro o si ha
+        fallado demasiadas veces. La contraseña o la llave se comprueban después, con el reto."""
         if m.get('mesa') and m.get('mesa') != self.mesa:
             return 'Esa mesa no está abierta ahora: el máster tiene otra partida abierta, o el código es de otra mesa.', 'mesa'
         usuario = m.get('usuario')
         if not isinstance(usuario, str) or usuario not in self.cuentas:
             return 'En esta mesa no hay nadie con ese nombre.', 'nombre'
-        if m.get('llave'):
-            if not any(hmac.compare_digest(huella(m['llave']), h) for h in self.llaves.get(usuario, [])):
-                return 'La llave de este ordenador ya no vale: entra otra vez con el código y tu contraseña.', 'llave'
-        elif not comprueba(m.get('clave'), self.cuentas[usuario]):
-            return 'Contraseña incorrecta.', 'clave'
         if usuario in self.nombres():
             return f'{usuario} ya está dentro desde otro ordenador.', 'dentro'
+        veces, desde = self.fallos.get(usuario, (0, 0))
+        if veces >= INTENTOS and time.monotonic() - desde < ESPERA:
+            return 'Demasiados intentos fallidos con ese nombre: espera un minuto.', 'espera'
+        if m.get('con') == 'llave' and not self.llaves.get(usuario):
+            return 'La llave de este ordenador ya no vale: entra otra vez con el código y tu contraseña.', 'llave'
+        if m.get('con') != 'llave' and not partes(self.cuentas[usuario]):
+            return 'Tu cuenta no tiene contraseña válida: pídele al máster una nueva.', 'clave'
         return None
+
+    def secretos(self, usuario, con):
+        """Con qué se comprueba la prueba: lo derivado de su contraseña, o lo de cada llave recordada."""
+        if con == 'llave':
+            return [bytes.fromhex(h) for h in self.llaves.get(usuario, [])]
+        return [partes(self.cuentas[usuario])[2]]
+
+    def falla(self, usuario):
+        veces, desde = self.fallos.get(usuario, (0, 0))
+        if time.monotonic() - desde > ESPERA:
+            veces, desde = 0, time.monotonic()
+        self.fallos[usuario] = (veces + 1, desde)
 
     def atiende(self, s, c, m):
         if c['nombre'] is None:
@@ -240,19 +288,42 @@ class Servidor:
                 elif self.carpeta:
                     envia(s, {'tipo': 'jugadores', 'partida': self.carpeta.stem, 'nombres': sorted(self.cuentas)})
                 return
-            fallo = self.entrada(m) if m.get('tipo') == 'hola' else ('Primero, hola.', 'hola')
-            if fallo:
-                envia(s, {'tipo': 'error', 'texto': fallo[0], 'motivo': fallo[1]})
-                s.disconnectFromHost()
-                return
-            c['nombre'] = m['usuario']
-            if m.get('recordar') is True:
-                llave = os.urandom(24).hex()
-                self.llaves[c['nombre']] = (self.llaves.get(c['nombre'], []) + [huella(llave)])[-5:]  # 5 ordenadores
-                self.al_recordar()
-                envia(s, {'tipo': 'llave', 'llave': llave})
-            self.avisar(f"{c['nombre']} se ha unido")
-            self.presenta(s, c)
+            if m.get('tipo') == 'hola':
+                fallo = self.entrada(m)
+                if not fallo:  # el reto: un aleatorio que sirve una vez, y la sal y las vueltas para su contraseña
+                    con = 'llave' if m.get('con') == 'llave' else 'clave'
+                    c['reto'] = (m, con, os.urandom(16).hex())
+                    reto = {'tipo': 'reto', 'reto': c['reto'][2]}
+                    if con == 'clave':
+                        sal, vueltas, _ = partes(self.cuentas[m['usuario']])
+                        reto |= {'sal': sal, 'vueltas': vueltas}
+                    envia(s, reto)
+                    return
+            elif m.get('tipo') == 'prueba' and c.get('reto'):
+                hola, con, reto = c.pop('reto')
+                usuario = hola['usuario']
+                fallo = self.entrada(hola)  # puede haber cambiado mientras (otro entró con ese nombre)
+                ok = [x for x in (self.secretos(usuario, con) if not fallo and usuario in self.cuentas else [])
+                      if isinstance(m.get('prueba'), str) and hmac.compare_digest(prueba(x, reto), m['prueba'])]
+                if not fallo and not ok:
+                    self.falla(usuario)
+                    fallo = ('La llave de este ordenador ya no vale: entra otra vez con el código y tu contraseña.', 'llave') \
+                        if con == 'llave' else ('Contraseña incorrecta.', 'clave')
+                if not fallo:
+                    self.fallos.pop(usuario, None)
+                    c['nombre'] = usuario
+                    if hola.get('recordar') is True and con == 'clave':
+                        nueva = huella(llave_de(ok[0], reto))
+                        self.llaves[usuario] = (self.llaves.get(usuario, []) + [nueva])[-5:]  # hasta 5 ordenadores
+                        self.al_recordar()
+                        envia(s, {'tipo': 'recordada'})
+                    self.avisar(f'{usuario} se ha unido')
+                    self.presenta(s, c)
+                    return
+            else:
+                fallo = ('Primero, hola.', 'hola')
+            envia(s, {'tipo': 'error', 'texto': fallo[0], 'motivo': fallo[1]})
+            s.disconnectFromHost()
         elif m.get('tipo') == 'tengo' and isinstance(m.get('archivos'), dict):
             c['tiene'] = {k: v for k, v in m['archivos'].items() if isinstance(k, str) and isinstance(v, str)}
             self.envia_vista(s, c)
@@ -332,7 +403,7 @@ class Cliente:
 
     def __init__(self, raiz, al_ver, avisar, al_dado=lambda *a: None):
         self.raiz, self.al_ver, self.avisar, self.al_dado = Path(raiz), al_ver, avisar, al_dado
-        self.carpeta, self.buf, self.hola = None, bytearray(), {}
+        self.carpeta, self.buf, self.hola, self.secreto, self.nueva = None, bytearray(), {}, None, None
         self.al_nombres = lambda partida, nombres: None  # respuesta a mira(): los jugadores de esa mesa
         self.al_llave = lambda llave: None  # el máster nos recuerda: guardar la llave para la próxima vez
         self.al_fallo = lambda texto, motivo: None  # no nos deja entrar (motivo: mesa, nombre, clave, llave, dentro)
@@ -344,8 +415,9 @@ class Cliente:
 
     def conectar(self, host, usuario, clave, puerto=PUERTO, mesa='', llave='', recordar=False):
         """Entrar: con la contraseña (y recordar: pedir una llave) o con la llave que se guardó."""
-        self.hola = {'tipo': 'hola', 'usuario': usuario, 'mesa': mesa, 'recordar': recordar}
-        self.hola |= {'llave': llave} if llave else {'clave': clave}
+        self.hola = {'tipo': 'hola', 'usuario': usuario, 'mesa': mesa, 'recordar': recordar,
+                     'con': 'llave' if llave else 'clave'}
+        self.secreto = ('llave', llave) if llave else ('clave', clave)  # se queda aquí: solo viaja la prueba
         self.abre(host, puerto)
 
     def mira(self, host, puerto, mesa):
@@ -356,7 +428,8 @@ class Cliente:
     def entra(self, host, puerto, mesa, usuario, clave, recordar):
         """Después de mira(): por la misma conexión si sigue abierta; si no, otra vez."""
         if self.sock.state() == QAbstractSocket.SocketState.ConnectedState and self.hola.get('tipo') == 'quien':
-            self.hola = {'tipo': 'hola', 'usuario': usuario, 'clave': clave, 'mesa': mesa, 'recordar': recordar}
+            self.hola = {'tipo': 'hola', 'usuario': usuario, 'mesa': mesa, 'recordar': recordar, 'con': 'clave'}
+            self.secreto = ('clave', clave)
             envia(self.sock, self.hola)
         else:
             self.conectar(host, usuario, clave, puerto, mesa, recordar=recordar)
@@ -393,8 +466,21 @@ class Cliente:
                 self.al_fallo(str(m.get('texto')), str(m.get('motivo', '')))
         elif tipo == 'jugadores' and isinstance(m.get('nombres'), list):
             self.al_nombres(str(m.get('partida', '')), [n for n in m['nombres'] if isinstance(n, str)][:100])
-        elif tipo == 'llave' and isinstance(m.get('llave'), str):
-            self.al_llave(m['llave'][:200])
+        elif tipo == 'reto' and self.secreto and re.fullmatch(r'[0-9a-f]{32}', str(m.get('reto'))):
+            con, valor = self.secreto
+            self.secreto = None  # la contraseña, fuera de la memoria en cuanto se usa
+            if con == 'llave':
+                secreto = bytes.fromhex(huella(valor))
+            else:
+                sal, vueltas = str(m.get('sal')), m.get('vueltas')
+                if not (re.fullmatch(r'[0-9a-f]{8,64}', sal) and isinstance(vueltas, int) and 1000 <= vueltas <= MAX_VUELTAS):
+                    raise ValueError('reto raro')
+                secreto = deriva(valor, sal, vueltas)
+            self.nueva = llave_de(secreto, m['reto']) if self.hola.get('recordar') and con == 'clave' else None
+            envia(self.sock, {'tipo': 'prueba', 'prueba': prueba(secreto, m['reto'])})
+        elif tipo == 'recordada' and self.nueva:
+            self.al_llave(self.nueva)
+            self.nueva = None
         elif tipo == 'partida':
             nombre = str(m.get('nombre', ''))
             if not nombre or nombre.startswith('.') or Path(nombre).name != nombre:

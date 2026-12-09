@@ -339,7 +339,12 @@ def test_player_mirror_follows_master():
 def test_table_code_names_and_session_key():
     """Código de la mesa, lista de nombres, mesa equivocada y la llave de «recordar en este ordenador»."""
     from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
-    from red import Cliente, Servidor, cifra, codigo, descodifica, vista
+    from red import Cliente, Servidor, cifra, codigo, comprueba, deriva, descodifica, partes, vista
+    sal = '00ff' * 8
+    old = sal + '$' + deriva('vieja', sal, 200_000).hex()  # una contraseña guardada con la versión anterior
+    assert comprueba('vieja', old) and not comprueba('otra', old) and partes(old)[1] == 200_000
+    assert partes(cifra('nueva'))[1] == 600_000 and comprueba('nueva', cifra('nueva'))
+    assert partes('pbkdf2$999999999$00$00') is None and not comprueba('x', 'basura')
     code = codigo('100.101.7.42', 47470, '0badc0de')
     assert code.startswith('MESA-') and descodifica(code) == ('100.101.7.42', 47470, '0badc0de')
     assert descodifica(code.lower().replace('-', ' ').replace('0', 'o')) == descodifica(code)  # O por 0, sin guiones
@@ -353,7 +358,7 @@ def test_table_code_names_and_session_key():
     app = QCoreApplication.instance() or QCoreApplication([])
     with tempfile.TemporaryDirectory() as tmp:
         project = Project.create(Path(tmp) / 'master' / 'Sesion.mesa')
-        project.players = {'Ana': cifra('secreto'), 'Luis': cifra('otro')}
+        project.players = {'Ana': cifra('secreto'), 'Luis': old}
         project.save()
         assert Project(project.folder).ident == project.ident  # el identificador no cambia al reabrir
         server, saved = Servidor(lambda t: None, lambda *a: None), []
@@ -396,6 +401,15 @@ def test_table_code_names_and_session_key():
         assert wait(lambda: fails[-1] == 'llave')
         again.conectar('127.0.0.1', 'Nadie', 'x', port, project.ident)
         assert wait(lambda: fails[-1] == 'nombre')
+        before = len(fails)
+        for k in range(5):  # quien prueba contraseñas se queda un minuto sin poder
+            again.conectar('127.0.0.1', 'Luis', f'mal{k}', port, project.ident)
+            assert wait(lambda: len(fails) == before + k + 1) and fails[-1] == 'clave'
+        again.conectar('127.0.0.1', 'Luis', 'vieja', port, project.ident)
+        assert wait(lambda: fails[-1] == 'espera')
+        server.fallos.clear()  # pasado el minuto, la vieja sigue valiendo
+        again.conectar('127.0.0.1', 'Luis', 'vieja', port, project.ident)
+        assert wait(lambda: server.nombres() == ['Luis'])
         server.cerrar()
         app.processEvents()
 

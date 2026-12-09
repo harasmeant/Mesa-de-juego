@@ -54,4 +54,8 @@ La app tiene dos puertas: **Administrar una mesa** (eres el máster, en tu orden
 
 - El código no es secreto: solo dice dónde está la mesa. Lo que abre la puerta es usuario y contraseña (o la llave de sesión), que el máster guarda cifradas como ahora.
 - Todo lo que manda un jugador lo comprueba el máster: solo su ficha, sus trazos y las notas que le deja escribir; tamaños máximos; nada fuera de la carpeta.
+- **La contraseña no viaja nunca**: el máster manda un reto aleatorio y el jugador responde con una prueba hecha con su contraseña (HMAC del reto con su PBKDF2). Sirve una sola vez, así que quien escuche la red no puede ni leerla ni repetirla. Con la llave de «recordar» pasa igual, y la llave tampoco viaja: la calculan los dos lados al entrar.
+- Contraseñas guardadas con PBKDF2-SHA256 de 600 000 vueltas y sal aleatoria (las de antes, de 200 000, siguen valiendo; al cambiarlas pasan a 600 000).
+- Tras 5 fallos seguidos con un nombre, un minuto sin poder probar.
+- Lo que no cubre: sin Tailscale, el resto de la partida (vista, archivos, tiradas) va sin cifrar por la red de casa; la carpeta .mesa del máster está en claro en su disco (la contraseña de máster solo impide abrirla con la app); y quien tenga el .mesa del máster podría entrar como cualquier jugador.
 - Tailscale cifra la conexión.
