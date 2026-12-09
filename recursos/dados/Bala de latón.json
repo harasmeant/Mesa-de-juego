@@ -1,0 +1,9 @@
+{
+  "nombre": "Bala de latón",
+  "relleno": "#d9a94e",
+  "relleno2": "#b0603a",
+  "borde": "#4a300c",
+  "numero": "#2e1c05",
+  "grosor": 1.5,
+  "forma": "bala"
+}

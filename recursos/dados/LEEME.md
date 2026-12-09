@@ -13,10 +13,11 @@ Para hacer una nueva:
 |---|---|
 | `nombre` | Nombre en la lista |
 | `relleno` | Color de la cara |
-| `relleno2` | Segundo color para un degradado de arriba a abajo (vacío = liso) |
+| `relleno2` | Dado normal: segundo color para un degradado de arriba a abajo. Bala: color de la punta. Vacío = liso |
 | `borde` | Color del canto |
 | `numero` | Color del número |
 | `grosor` | Grosor del canto, de 0 a 6 |
+| `forma` | Vacío = el dado de siempre · `"prisma"` = prisma de 6 caras que rueda sobre su eje · `"bala"` = el prisma con punta |
 
 Si un color no se entiende, la piel no sale en la lista. La piel viaja con la tirada, así que los demás
 ven tus dados aunque no tengan tu archivo.

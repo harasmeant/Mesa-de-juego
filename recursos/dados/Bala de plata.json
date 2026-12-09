@@ -1,0 +1,9 @@
+{
+  "nombre": "Bala de plata",
+  "relleno": "#dde2e8",
+  "relleno2": "#9aa3ad",
+  "borde": "#2f363d",
+  "numero": "#161b20",
+  "grosor": 1.5,
+  "forma": "bala"
+}

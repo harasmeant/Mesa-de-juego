@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote
 
-from PySide6.QtCore import (QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
+from PySide6.QtCore import (QElapsedTimer, QStandardPaths, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation)
 from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon, QImage, QLinearGradient, QPainter, QPainterPath,
                            QPalette, QIntValidator, QKeySequence, QPen, QPixmap, QShortcut, QTextBlockFormat, QTextCharFormat,
@@ -32,9 +32,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QColorDialog, QC
                                QWidget)
 
 # Empaquetado (PyInstaller) los recursos van en _MEIPASS y las sesiones en Documentos; si no, junto al programa.
+# En Android (la app del jugador) solo se puede escribir en la carpeta de datos de la app.
 FROZEN = getattr(sys, 'frozen', False)
+ANDROID = hasattr(sys, 'getandroidapilevel')
 HERE = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
-PROJECTS = (Path.home() / 'Documents' / 'Mesa de juego') if FROZEN else HERE / 'proyectos'
+PROJECTS = (Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) if ANDROID
+            else (Path.home() / 'Documents' / 'Mesa de juego') if FROZEN else HERE / 'proyectos')
 EXAMPLE = HERE / 'ejemplos' / 'La Marea Hueca.mesa'
 DEFAULT_WALLPAPER = HERE / 'recursos' / 'fondo.jpg'  # el fondo de PrOSperus (wallpaper.jpg)
 IMAGES = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif')
@@ -458,6 +461,7 @@ def plain_view(view, markdown):
 DICE = (4, 6, 8, 10, 12, 20, 100)
 SKINS = HERE / 'recursos' / 'dados'  # pieles de los dados: un .json cada una (ver LEEME.md y _plantilla.json)
 HEX = re.compile(r'^#[0-9a-fA-F]{6}$')
+SHAPES = ('', 'prisma', 'bala')  # '' = el dado de siempre; prisma y bala son alargados y ruedan sobre su eje
 
 
 def skin_ok(data):
@@ -467,9 +471,10 @@ def skin_ok(data):
     out = {k: str(data.get(k, '')) for k in ('relleno', 'relleno2', 'borde', 'numero')}
     grosor = data.get('grosor', 2)
     if not all(HEX.match(out[k]) for k in ('relleno', 'borde', 'numero')) or (out['relleno2'] and not HEX.match(out['relleno2'])) \
-            or isinstance(grosor, bool) or not isinstance(grosor, (int, float)) or not 0 <= grosor <= 6:
+            or isinstance(grosor, bool) or not isinstance(grosor, (int, float)) or not 0 <= grosor <= 6 \
+            or data.get('forma', '') not in SHAPES:
         return None
-    return out | {'nombre': ' '.join(str(data.get('nombre', '')).split())[:40] or 'Sin nombre', 'grosor': grosor}
+    return out | {'forma': data.get('forma', ''), 'nombre': ' '.join(str(data.get('nombre', '')).split())[:40] or 'Sin nombre', 'grosor': grosor}
 
 
 def load_skins(folder=SKINS):
@@ -486,13 +491,14 @@ def load_skins(folder=SKINS):
 
 
 def skin_icon(skin, colors):
-    """Un d20 parado con la piel, para las listas «Mis dados»."""
+    """Un dado parado con la piel, para las listas «Mis dados»."""
     image = QPixmap(48, 48)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.scale(.7, .7)
-    centre = QPointF(32, 32)
+    scale = .42 if skin.get('forma') else .7
+    painter.scale(scale, scale)
+    centre = QPointF(24 / scale, 24 / scale)
     paint_die(painter, {'from': centre, 'to': centre, 'sides': 20, 'value': 20, 'crit': None, 'label': '', 'seed': 0,
                         'skin': skin}, Effects.ROLL, 1, colors)
     painter.end()
@@ -1358,10 +1364,20 @@ def dice(start, width, height, sides, results, label, skin=None, rng=random):
 def paint_die(painter, item, t, fade, colors):
     p = min(1.0, t / Effects.ROLL)
     ease = 1 - (1 - p) ** 2
-    pos = item['from'] + (item['to'] - item['from']) * ease - QPointF(0, 110 * bounce(p))
+    skin = item.get('skin') or {'relleno': colors.text, 'relleno2': '', 'borde': colors.accent, 'numero': colors.base,
+                                'grosor': 2, 'forma': ''}
+    long = skin.get('forma') in ('prisma', 'bala')
+    pos = item['from'] + (item['to'] - item['from']) * ease - QPointF(0, (25 if long else 110) * bounce(p))
     rolling = p < 1
     face = 1 + (t // 70 + item['seed']) % item['sides'] if rolling else item['value']
     size = 30 * (1.4 if item['crit'] and not rolling else 1)
+    if long:
+        painter.setOpacity(fade)
+        paint_long_die(painter, item, pos, ease, rolling, face, size, skin, colors)
+        if not rolling and item['label']:
+            pill(painter, pos + QPointF(0, size + 22), item['label'], colors)
+        painter.setOpacity(1)
+        return
     n = CORNERS.get(item['sides'], 6)
     turn = (1 - p) ** 2 * 900 + (45 if item['sides'] in (8, 10) else 0)
     shape = QPainterPath()
@@ -1372,8 +1388,6 @@ def paint_die(painter, item, t, fade, colors):
     shape.closeSubpath()
     painter.setOpacity(fade)
     painter.fillPath(shape.translated(3, 4), QColor(0, 0, 0, 90))  # sombra
-    skin = item.get('skin') or {'relleno': colors.text, 'relleno2': '', 'borde': colors.accent, 'numero': colors.base,
-                                'grosor': 2}
     fill = QLinearGradient(pos - QPointF(0, size), pos + QPointF(0, size))
     fill.setColorAt(0, QColor(skin['relleno']))
     fill.setColorAt(1, QColor(skin['relleno2'] or skin['relleno']))
@@ -1389,6 +1403,70 @@ def paint_die(painter, item, t, fade, colors):
     if not rolling and item['label']:
         pill(painter, pos + QPointF(0, size + 22), item['label'], colors)
     painter.setOpacity(1)
+
+
+def paint_long_die(painter, item, pos, ease, rolling, face, size, skin, colors):
+    """Dado alargado visto desde arriba: un prisma de 6 caras (con punta si es una bala) que rueda sobre su eje,
+    cruzado a la marcha. Las caras pasan por arriba con su luz, frena y se para con una cara arriba y el número en ella."""
+    move = item['to'] - item['from']
+    heading = math.atan2(move.y(), move.x()) if move.x() or move.y() else math.pi / 2
+    radius, half = size * .5, size * 1.35
+    tip = radius * 1.25 if skin['forma'] == 'bala' else 0
+    turns = 2 + item['seed'] % 3
+    phi = (1 - ease) * turns * 2 * math.pi  # vueltas enteras: acaba con la cara 0 justo arriba
+    painter.save()
+    painter.translate(pos)
+    painter.rotate(math.degrees(heading) + 90)  # x: el eje del dado; y: hacia donde rueda
+    body = QPainterPath()
+    body.addRect(QRectF(-half, -radius, 2 * half, 2 * radius))
+    outline = QPainterPath(body)
+    if tip:
+        nose = QPainterPath(QPointF(half, -radius))
+        nose.cubicTo(QPointF(half + tip * .55, -radius), QPointF(half + tip, -radius * .35), QPointF(half + tip, 0))
+        nose.cubicTo(QPointF(half + tip, radius * .35), QPointF(half + tip * .55, radius), QPointF(half, radius))
+        nose.closeSubpath()
+        outline = outline.united(nose)
+    painter.fillPath(outline.translated(3, 4), QColor(0, 0, 0, 90))  # sombra
+    crit = item['crit'] if item['crit'] and not rolling else None
+    base = QColor(crit or skin['relleno'])
+    border = QPen(QColor(skin['borde']), skin['grosor']) if skin['grosor'] else Qt.PenStyle.NoPen
+    top = None
+    for k in range(6):
+        theta = (phi + k * math.pi / 3 + math.pi) % (2 * math.pi) - math.pi  # 0 = cara arriba
+        light = math.cos(theta)
+        if light <= 0:
+            continue
+        a, b = sorted((radius * math.sin(max(-math.pi / 2, theta - math.pi / 6)),
+                       radius * math.sin(min(math.pi / 2, theta + math.pi / 6))))
+        band = QRectF(-half, a, 2 * half, b - a)
+        painter.fillRect(band, base.darker(int(100 + (1 - light) * 140)))
+        if top is None or light > top[0]:
+            top = (light, band)
+    if tip:
+        metal = QColor(crit or skin['relleno2'] or QColor(skin['relleno']).darker(130))
+        shine = QLinearGradient(0, -radius, 0, radius)
+        shine.setColorAt(0, metal.darker(160))
+        shine.setColorAt(.4, metal.lighter(135))
+        shine.setColorAt(1, metal.darker(190))
+        painter.fillPath(nose, QBrush(shine))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(border)
+    for k in range(6):  # aristas entre caras, solo las de arriba
+        edge = (phi + k * math.pi / 3 + math.pi / 6 + math.pi) % (2 * math.pi) - math.pi
+        if abs(edge) < math.pi / 2:
+            y = radius * math.sin(edge)
+            painter.drawLine(QPointF(-half, y), QPointF(half, y))
+    painter.drawPath(outline)
+    if top and top[1].height() > radius * .5:
+        font = painter.font()
+        font.setPointSizeF(max(8.0, min(top[1].height() * .7, 18.0)))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(colors.base if crit else skin['numero']))
+        painter.translate(top[1].center())
+        painter.rotate(-math.degrees(heading) - 90)  # el número, derecho para quien mira
+        painter.drawText(QRectF(-radius * 1.5, -radius, radius * 3, radius * 2), Qt.AlignmentFlag.AlignCenter, str(face))
+    painter.restore()
 
 
 def arrowhead(tip, angle, size):

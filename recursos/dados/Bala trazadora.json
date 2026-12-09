@@ -1,0 +1,9 @@
+{
+  "nombre": "Bala trazadora",
+  "relleno": "#2b2b30",
+  "relleno2": "#e0402e",
+  "borde": "#ff7a5c",
+  "numero": "#ffd7a8",
+  "grosor": 1.5,
+  "forma": "bala"
+}

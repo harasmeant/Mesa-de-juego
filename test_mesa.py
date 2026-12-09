@@ -421,7 +421,8 @@ def test_dice_skins_load_and_reject_bad_colors():
     assert all(skin_ok(s) == s for s in skins.values())
     good = {'nombre': ' Mi  dado ', 'relleno': '#112233', 'relleno2': '', 'borde': '#ffffff', 'numero': '#000000', 'grosor': 3}
     assert skin_ok(good)['nombre'] == 'Mi dado'
-    for bad in ({'relleno': 'red'}, {'relleno2': '#12'}, {'grosor': 9}, {'grosor': True}, {'borde': '#fff; x'}):
+    assert skins['Bala de latón']['forma'] == 'bala' and skin_ok(good)['forma'] == ''
+    for bad in ({'relleno': 'red'}, {'relleno2': '#12'}, {'grosor': 9}, {'grosor': True}, {'borde': '#fff; x'}, {'forma': 'esfera'}):
         assert skin_ok(good | bad) is None
     assert skin_ok('Oro') is None
 
